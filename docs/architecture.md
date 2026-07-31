@@ -97,6 +97,9 @@ The engines and frameworks are already complicated. Outsource all strong math (w
   - FXSpot, FXForward, InterestRate, XCCYBasisSwap
   - Bond, FuturesContract, RepoRate
   - OptionQuote, VolSurface
+- **finkit.portfolio**: Versioned external portfolio snapshots
+  - Strict `portfolio-feed` schema-v1 CSV validation
+  - Account-grain holdings retained without conversion to trading positions
 
 ### Layer 4: Calculation Libraries
 | Module | Purpose | Key Functions |
@@ -165,6 +168,16 @@ Order and execution management:
 - **Order/Fill types**: Market, limit, stop orders
 - **IExecutionEngine**: Swappable execution (backtest, paper, live)
 - **IFillModel**: CloseFill, NextBarOpen, VWAP models
+
+### portfolio
+External portfolio ingestion boundary:
+- `ExternalHoldingV1` retains account, instrument, source value, native currency,
+  total cost, adjusted cost, effective cost basis, and allocation category
+- `load_external_snapshot_v1()` rejects schema drift, mixed dates, duplicate
+  account/symbol keys, unsupported currencies, invalid numeric fields, and
+  inconsistent effective cost basis
+- conversion into execution-oriented `trading::Position` is deliberately not
+  implicit because it would collapse account identity, cash, and source values
 
 ### risk
 Risk management framework:

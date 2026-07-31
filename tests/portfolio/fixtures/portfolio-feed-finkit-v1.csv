@@ -1,0 +1,11 @@
+schema_version,as_of,account_id,account_name,account_type,kind,symbol,description,quantity,price,priced_as_of,market_value,currency,total_cost,adjusted_cost,cost_basis,category
+1,2026-06-15,1001,Example Taxable,Taxable,cash,$CASH.USD,Cash,,,2026-06-15,1250.00,USD,,,,Cash & T-Bills
+1,2026-06-15,1001,Example Taxable,Taxable,security,000000AA1,EXAMPLE TREASURY NOTE,25000,98.50,2026-06-12,24625.00,USD,24100.00,24380.25,24380.25,Bonds (Nominal)
+1,2026-06-15,1001,Example Taxable,Taxable,security,AAA,EXAMPLE EQUITY ETF,120,410.25,2026-06-12,49230.00,USD,38000.00,38000.00,38000.00,Long US Beta
+1,2026-06-15,1001,Example Taxable,Taxable,security,BBB,"EXAMPLE CO, CLASS A",75,52.10,2026-06-12,3907.50,USD,4200.00,4150.00,4150.00,Long US Beta
+1,2026-06-15,1001,Example Taxable,Taxable,security,FUNDX,EXAMPLE PRIVATE CREDIT FUND,1500.5000,10.20,2026-06-12,15305.10,USD,,,,Private Credit
+1,2026-06-15,1002,Example Retirement,Tax-free,cash,$CASH.USD,Cash,,,2026-06-15,800.00,USD,,,,Cash & T-Bills
+1,2026-06-15,1002,Example Retirement,Tax-free,security,CCC,EXAMPLE BOND FUND,300,25.40,2026-06-12,7620.00,USD,7500.00,7500.00,7500.00,Bonds (Nominal)
+1,2026-06-15,1002,Example Retirement,Tax-free,security,INTLX,EXAMPLE EUROPE ETF,200,31.75,2026-06-12,6350.00,EUR,5900.00,5900.00,5900.00,Long International Beta
+1,2026-06-15,2001,Example Trading,Taxable,cash,$CASH.USD,Cash,,,2026-06-15,5000.00,USD,,,,Speculative/Trading
+1,2026-06-15,2001,Example Trading,Taxable,security,DDD,EXAMPLE GROWTH STOCK,40,88.00,2026-06-12,3520.00,USD,3000.00,3000.00,3000.00,Speculative/Trading

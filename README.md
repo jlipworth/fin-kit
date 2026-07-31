@@ -21,6 +21,7 @@ Before you build fin-kit, read the setup guide and complete the QuantLib step:
 
 - **Core**: Time series containers, date/time handling, numerical utilities
 - **Data**: Market data ingestion, storage, and normalization
+- **Portfolio**: Strict import of versioned external holdings snapshots
 - **Analysis**: Technical indicators, statistical analysis, signal generation
 - **Backtest**: Event-driven backtesting engine with realistic execution modeling
 - **Viz**: Terminal-based visualization and reporting
@@ -66,6 +67,7 @@ fin-kit/
 ├── src/
 │   ├── core/       # Foundation: time series, datetime, numerics
 │   ├── data/       # Data ingestion and storage
+│   ├── portfolio/  # Versioned external holdings snapshot boundary
 │   ├── analysis/   # Indicators and statistics
 │   ├── backtest/   # Backtesting engine
 │   └── viz/        # Visualization
