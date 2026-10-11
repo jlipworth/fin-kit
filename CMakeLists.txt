@@ -46,6 +46,21 @@ find_package(QuantLib 1.40 REQUIRED)
 # Boost headers (required by QuantLib)
 find_package(Boost REQUIRED)
 
+# QuantLib's installed config exports the Homebrew prefix include directory it
+# was built against. That leaks every Homebrew header (e.g. a newer fmt than
+# Conan's) ahead of Conan packages and breaks linking. Keep only QuantLib's own
+# headers and take Boost from its keg-only include directory instead.
+if(APPLE AND HOMEBREW_PREFIX)
+  get_target_property(_quantlib_includes QuantLib::QuantLib
+                      INTERFACE_INCLUDE_DIRECTORIES)
+  list(REMOVE_ITEM _quantlib_includes "${HOMEBREW_PREFIX}/include")
+  set_target_properties(
+    QuantLib::QuantLib
+    PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_quantlib_includes}"
+               INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "")
+  target_link_libraries(QuantLib::QuantLib INTERFACE Boost::boost)
+endif()
+
 # Conan-installed packages
 find_package(libpqxx REQUIRED)
 find_package(redis++ REQUIRED)
