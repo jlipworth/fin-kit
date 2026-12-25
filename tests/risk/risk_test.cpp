@@ -7,6 +7,8 @@
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <string>
+#include <utility>
+#include <vector>
 
 import finkit.risk;
 import finkit.trading;
@@ -1098,6 +1100,199 @@ TEST(RiskTest, ResetLiquidationClearsState) {
     EXPECT_FALSE(eng.is_symbol_locked("AAPL"));
     EXPECT_EQ(eng.check_pre_trade(make_market_order("AAPL", OrderSide::Buy, 10.0), pf, fx).decision,
               RiskDecision::Allow);
+}
+
+// ============================================================================
+// Orders that cross zero open a new position and are held to every limit
+// ============================================================================
+
+TEST(RiskTest, CrossZeroFlipIsHeldToExposureLimits) {
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_nav(10000.0);
+    pf.set_position(pos("AAPL", 100.0, 100.0)); // 100% of NAV
+    auto violations = [&](const RiskLimits& limits, double sell_qty) {
+        RiskConfig cfg;
+        cfg.limits = limits;
+        StandardRiskEngine eng(cfg);
+        return eng.check_pre_trade(make_market_order("AAPL", OrderSide::Sell, sell_qty), pf, fx)
+            .violated_limits;
+    };
+    RiskLimits notional, concentration, sector, currency, gross, leverage;
+    notional.default_position_limits.max_notional = 5000.0;
+    concentration.default_position_limits.max_concentration_pct = 0.5;
+    sector.concentration.default_max_sector_pct = 0.5;
+    currency.concentration.default_max_currency_pct = 0.5;
+    gross.portfolio.max_gross_exposure = 5000.0;
+    leverage.portfolio.max_leverage = 0.5;
+    const std::vector<std::pair<RiskLimits, std::string>> cases = {
+        {notional, "position.max_notional"},
+        {concentration, "position.max_concentration"},
+        {sector, "concentration.sector.UNCLASSIFIED"},
+        {currency, "concentration.currency.USD"},
+        {gross, "portfolio.max_gross_exposure"},
+        {leverage, "portfolio.max_leverage"}};
+    for (const auto& [limits, name] : cases) {
+        // To -80 (smaller than before) and to -100 (the same size): over the limit.
+        for (double qty : {180.0, 200.0}) {
+            EXPECT_EQ(violations(limits, qty), std::vector<std::string>{name})
+                << name << " " << qty;
+        }
+        // To -50, exactly at the limit, and to flat.
+        EXPECT_TRUE(violations(limits, 150.0).empty()) << name;
+        EXPECT_TRUE(violations(limits, 100.0).empty()) << name;
+    }
+}
+
+TEST(RiskTest, CrossZeroFlipCannotWorsenNetFromPostCloseBook) {
+    RiskConfig cfg;
+    cfg.limits.portfolio.max_net_exposure = 5000.0;
+    StandardRiskEngine eng(cfg);
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_nav(100000.0);
+    pf.set_position(pos("AAPL", 200.0, 100.0)); // net +20000
+    auto decide = [&](double qty) {
+        return eng.check_pre_trade(make_market_order("AAPL", OrderSide::Sell, qty), pf, fx)
+            .decision;
+    };
+    EXPECT_EQ(decide(350.0), RiskDecision::Reject); // net -15000: smaller, but newly opened
+    EXPECT_EQ(decide(250.0), RiskDecision::Allow);  // net -5000: at the limit
+    EXPECT_EQ(decide(200.0), RiskDecision::Allow);
+
+    // Rest of the book +30000: the new short leg offsets it, so the flip helps.
+    pf.set_position(pos("MSFT", 300.0, 100.0));
+    EXPECT_EQ(decide(350.0), RiskDecision::Allow);
+    // Rest of the book -30000: closing is allowed, going further short is not.
+    pf.set_position(pos("MSFT", -300.0, 100.0));
+    EXPECT_EQ(decide(200.0), RiskDecision::Allow);
+    EXPECT_EQ(decide(210.0), RiskDecision::Reject);
+}
+
+// ============================================================================
+// NAV-relative limits without positive NAV
+// ============================================================================
+
+TEST(RiskTest, NavRelativeLimitsFailClosedWithoutPositiveNav) {
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_position(pos("AAPL", 100.0, 100.0));
+    RiskLimits concentration, sector, currency, leverage;
+    concentration.default_position_limits.max_concentration_pct = 0.5;
+    sector.concentration.default_max_sector_pct = 0.5;
+    currency.concentration.default_max_currency_pct = 0.5;
+    leverage.portfolio.max_leverage = 2.0;
+    const auto buy = make_market_order("AAPL", OrderSide::Buy, 1.0);
+    const auto sell = make_market_order("AAPL", OrderSide::Sell, 50.0);
+    for (double nav : {0.0, -5000.0, std::nan("")}) {
+        pf.set_nav(nav);
+        for (const auto& limits : {concentration, sector, currency, leverage}) {
+            RiskConfig cfg;
+            cfg.limits = limits;
+            StandardRiskEngine eng(cfg);
+            EXPECT_EQ(eng.check_pre_trade(buy, pf, fx).decision, RiskDecision::Reject) << nav;
+            EXPECT_EQ(eng.check_pre_trade(sell, pf, fx).decision, RiskDecision::Allow) << nav;
+        }
+        // Limits that are not enabled stay out of the way.
+        StandardRiskEngine unlimited;
+        EXPECT_EQ(unlimited.check_pre_trade(buy, pf, fx).decision, RiskDecision::Allow) << nav;
+    }
+}
+
+// ============================================================================
+// Drawdown breach with nothing left to liquidate
+// ============================================================================
+
+TEST(RiskTest, DrawdownBreachOnFlatBookRebasesInsteadOfLiquidating) {
+    RiskConfig cfg;
+    cfg.limits.pnl.max_drawdown_pct = 0.10;
+    StandardRiskEngine eng(cfg);
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_hwm(100000.0);
+    pf.set_nav(85000.0);
+    pf.set_position(pos("AAPL", 0.0, 50.0)); // closed earlier
+    auto actions = eng.monitor(pf, fx, make_timestamp(2024, 6, 1));
+    ASSERT_EQ(actions.size(), 1u);
+    EXPECT_EQ(actions[0].action, RiskActionEvent::Action::Alert);
+    EXPECT_EQ(actions[0].limit_name, "max_drawdown");
+    EXPECT_EQ(eng.get_state(), PortfolioState::Normal);
+    EXPECT_EQ(eng.check_pre_trade(make_market_order("AAPL", OrderSide::Buy, 1.0), pf, fx).decision,
+              RiskDecision::Allow);
+    // Reported once; drawdown now counts from 85000.
+    EXPECT_TRUE(eng.monitor(pf, fx, make_timestamp(2024, 6, 2)).empty());
+    pf.set_position(pos("AAPL", 100.0, 50.0));
+    pf.set_nav(80000.0); // 5.9%
+    EXPECT_TRUE(eng.monitor(pf, fx, make_timestamp(2024, 6, 3)).empty());
+    pf.set_nav(76000.0); // 10.6%
+    actions = eng.monitor(pf, fx, make_timestamp(2024, 6, 4));
+    ASSERT_EQ(actions.size(), 1u);
+    EXPECT_EQ(actions[0].action, RiskActionEvent::Action::Liquidate);
+}
+
+TEST(RiskTest, InsolventFlatBookHaltsDirectly) {
+    RiskConfig cfg;
+    cfg.limits.pnl.max_drawdown_pct = 0.10;
+    for (double nav : {0.0, -5000.0}) {
+        StandardRiskEngine eng(cfg);
+        StaticFXProvider fx;
+        MockPortfolio pf;
+        pf.set_hwm(100000.0);
+        pf.set_nav(nav);
+        auto actions = eng.monitor(pf, fx, make_timestamp(2024, 6, 1));
+        ASSERT_EQ(actions.size(), 1u);
+        EXPECT_EQ(actions[0].action, RiskActionEvent::Action::Halt);
+        EXPECT_EQ(actions[0].limit_name, "insolvent");
+        EXPECT_EQ(eng.get_state(), PortfolioState::Halted);
+        EXPECT_TRUE(eng.monitor(pf, fx, make_timestamp(2024, 6, 2)).empty());
+    }
+}
+
+// ============================================================================
+// Order quantity validation
+// ============================================================================
+
+TEST(RiskTest, PreTradeRejectsInvalidQuantity) {
+    StandardRiskEngine eng;
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    for (double qty : {0.0, -5.0, std::nan(""), HUGE_VAL, -HUGE_VAL}) {
+        auto r = eng.check_pre_trade(make_market_order("AAPL", OrderSide::Buy, qty), pf, fx);
+        EXPECT_EQ(r.decision, RiskDecision::Reject) << qty;
+        EXPECT_FALSE(r.reason.empty());
+        EXPECT_FALSE(r.adjusted_quantity.has_value());
+    }
+}
+
+// ============================================================================
+// Reference data decides the denomination currency everywhere
+// ============================================================================
+
+TEST(RiskTest, DenominationCurrencyIsResolvedConsistently) {
+    // The position was booked as USD, but reference data says EUR.
+    RiskConfig cfg;
+    cfg.instrument_info["EFOO"].currency = Currency::EUR;
+    cfg.limits.portfolio.max_gross_exposure = 1400.0;
+    StandardRiskEngine eng(cfg);
+    StaticFXProvider fx;
+    fx.set_rate(Currency::EUR, Currency::USD, 1.25);
+    MockPortfolio pf;
+    pf.set_nav(10000.0);
+    pf.set_position(pos("EFOO", 10.0, 100.0, Currency::USD)); // 1000 EUR = 1250 USD
+    pf.set_last_price("OTHER", 1.0);
+    EXPECT_DOUBLE_EQ(eng.get_metrics(pf, fx).gross_exposure, 1250.0);
+    // As the order's own symbol: 11 x 100 EUR = 1375, 12 x 100 EUR = 1500.
+    EXPECT_EQ(eng.check_pre_trade(make_market_order("EFOO", OrderSide::Buy, 1.0), pf, fx).decision,
+              RiskDecision::Allow);
+    EXPECT_EQ(eng.check_pre_trade(make_market_order("EFOO", OrderSide::Buy, 2.0), pf, fx).decision,
+              RiskDecision::Reject);
+    // As the rest of the book: 1250 + 150 is at the limit, 1250 + 151 over it.
+    EXPECT_EQ(
+        eng.check_pre_trade(make_market_order("OTHER", OrderSide::Buy, 150.0), pf, fx).decision,
+        RiskDecision::Allow);
+    EXPECT_EQ(
+        eng.check_pre_trade(make_market_order("OTHER", OrderSide::Buy, 151.0), pf, fx).decision,
+        RiskDecision::Reject);
 }
 
 } // namespace

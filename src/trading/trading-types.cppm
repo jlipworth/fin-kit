@@ -57,23 +57,23 @@ enum class TimeInForce { Day, GTC, IOC, FOK, GTD, OPG };
 
 /// Order specification
 struct Order {
-    OrderId id;
-    string symbol;
+    OrderId id{};
+    string symbol{};
     OrderSide side{OrderSide::Buy};
     OrderType type{OrderType::Market};
     double quantity{0.0};
-    optional<double> limit_price;
-    optional<double> stop_price;
+    optional<double> limit_price{};
+    optional<double> stop_price{};
     TimeInForce tif{TimeInForce::Day};
-    string strategy_id;
-    map<string, string> metadata;
-    Timestamp created_at;
+    string strategy_id{};
+    map<string, string> metadata{};
+    Timestamp created_at{};
     OrderStatus status{OrderStatus::Pending};
 
     // For partial fills
     double filled_quantity{0.0};
     double avg_fill_price{0.0};
-    optional<string> rejection_reason;
+    optional<string> rejection_reason{};
 
     /// Set only by a risk engine on the forced-liquidation orders it generates.
     /// The backtest engine clears it on every strategy-submitted order, so it
@@ -82,7 +82,12 @@ struct Order {
 
     /// Day TIF bookkeeping owned by the execution engine: UTC day number (see
     /// utc_day_number) of the first session this order was eligible to trade.
-    optional<int> day_order_date;
+    optional<int> day_order_date{};
+
+    /// Stop-family bookkeeping owned by the execution engine: the trigger has been
+    /// touched on an earlier bar. From then on the order behaves as its base
+    /// (market/limit) type, even if the market moves back across the stop.
+    bool stop_triggered{false};
 };
 
 /// Order creation helpers. These are pure: created_at is whatever the caller
@@ -141,7 +146,10 @@ struct Position {
     Timestamp last_updated;
     double commissions_paid{0.0}; // Cumulative commissions on this symbol's fills
 
-    [[nodiscard]] auto notional() const -> double { return std::abs(quantity * market_price); }
+    /// 0 for an exactly flat position, whatever its last mark (0 * NaN is NaN).
+    [[nodiscard]] auto notional() const -> double {
+        return quantity == 0.0 ? 0.0 : std::abs(quantity * market_price);
+    }
 
     [[nodiscard]] auto unrealized_pnl() const -> double {
         return quantity * (market_price - avg_cost);

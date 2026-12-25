@@ -178,8 +178,8 @@ TEST(BacktestTest, InMemoryDataFeedReset) {
     feed.add_bar(make_bar("SPY", 2024, 1, 2, 470.0, 475.0, 469.0, 474.0));
     feed.add_bar(make_bar("SPY", 2024, 1, 3, 474.0, 478.0, 473.0, 477.0));
 
-    feed.next();
-    feed.next();
+    (void)feed.next();
+    (void)feed.next();
     EXPECT_FALSE(feed.has_more());
 
     feed.reset();
@@ -518,6 +518,32 @@ TEST(BacktestTest, MACrossoverMatchesNaiveMovingAverages) {
             }
         }
     }
+}
+
+// A closed position is worth nothing, whatever its symbol's mark.
+TEST(BacktestTest, NanMarkOnFlatPositionDoesNotPoisonNav) {
+    Portfolio portfolio(Currency::USD);
+    portfolio.deposit(1000.0);
+    StaticFXProvider fx;
+    const auto ts = make_timestamp(2024, 1, 2);
+    Fill fill{.order_id = OrderId{1},
+              .symbol = "AAA",
+              .side = OrderSide::Buy,
+              .quantity = 10.0,
+              .price = 50.0,
+              .fill_time = ts};
+    portfolio.apply_fill(fill);
+    fill.side = OrderSide::Sell;
+    portfolio.apply_fill(fill);
+    portfolio.mark_to_market("AAA", std::numeric_limits<double>::quiet_NaN(), ts);
+    EXPECT_DOUBLE_EQ(portfolio.nav(fx), 1000.0);
+    EXPECT_DOUBLE_EQ(portfolio.gross_exposure(fx), 0.0);
+    EXPECT_DOUBLE_EQ(portfolio.net_exposure(fx), 0.0);
+    // Reopening at a real price works as usual.
+    fill.side = OrderSide::Buy;
+    portfolio.apply_fill(fill);
+    portfolio.mark_to_market("AAA", 60.0, ts);
+    EXPECT_DOUBLE_EQ(portfolio.nav(fx), 1100.0);
 }
 
 } // namespace

@@ -101,6 +101,141 @@ private:
     size_t index_{0};
 };
 
+} // namespace finkit::backtest
+
+// Pre-trade view of the book (not exported).
+namespace finkit::backtest::detail {
+
+using std::map;
+using std::optional;
+using std::string;
+
+using finkit::risk::IFXRateProvider;
+using finkit::trading::BacktestExecutionEngine;
+using finkit::trading::Order;
+using finkit::trading::OrderSide;
+using finkit::trading::Position;
+using finkit::types::Currency;
+
+/// The portfolio as it may stand once working orders have filled, for checking one
+/// new order. Without it, orders submitted before any of them fills would each
+/// pass the limits alone and exceed them together.
+///
+/// A working order is only counted where it adds risk; it may never fill, so it is
+/// never relied on to make room:
+///  - in the new order's symbol, orders on the same side are counted, opposite
+///    ones are not. A second sell of the same shares is thus seen as a new short.
+///  - in every other symbol, whichever side would leave the larger |position|.
+///    A working order that only reduces a position therefore changes nothing.
+///
+/// Cash, NAV and prices are the current ones. positions() is built on first use,
+/// so checks that look at one symbol only never pay for the whole book. Valid only
+/// while neither the portfolio nor the working orders change.
+class ProjectedPortfolio : public finkit::risk::IPortfolio {
+public:
+    ProjectedPortfolio(const Portfolio& actual, const BacktestExecutionEngine& execution,
+                       const map<string, finkit::risk::InstrumentRiskInfo>& instruments,
+                       const Order& order)
+        : actual_(actual), execution_(execution), instruments_(instruments), order_(order) {}
+
+    [[nodiscard]] auto position(const string& symbol) const -> optional<Position> override {
+        Working working;
+        execution_.visit_open_orders(symbol, [&](const Order& open) { working.add(open); });
+        return project(symbol, working);
+    }
+
+    [[nodiscard]] auto positions() const -> const map<string, Position>& override {
+        if (!positions_) {
+            map<string, Working> working_by_symbol;
+            execution_.visit_open_orders(
+                [&](const Order& open) { working_by_symbol[open.symbol].add(open); });
+            positions_ = actual_.positions();
+            for (const auto& [symbol, working] : working_by_symbol) {
+                if (auto projected = project(symbol, working)) {
+                    positions_->insert_or_assign(symbol, *std::move(projected));
+                }
+            }
+        }
+        return *positions_;
+    }
+
+    [[nodiscard]] auto nav(const IFXRateProvider& fx) const -> double override {
+        return actual_.nav(fx);
+    }
+    [[nodiscard]] auto cash(Currency ccy) const -> double override { return actual_.cash(ccy); }
+    [[nodiscard]] auto high_water_mark() const -> double override {
+        return actual_.high_water_mark();
+    }
+    [[nodiscard]] auto base_currency() const -> Currency override {
+        return actual_.base_currency();
+    }
+    [[nodiscard]] auto last_price(const string& symbol) const -> double override {
+        return actual_.last_price(symbol);
+    }
+
+private:
+    /// Unfilled quantity of a symbol's working orders.
+    struct Working {
+        double buys{0.0};
+        double sells{0.0};
+        double limit_price{0.0}; // Highest limit; prices symbols never observed
+
+        void add(const Order& open) {
+            (open.side == OrderSide::Buy ? buys : sells) += open.quantity - open.filled_quantity;
+            limit_price = std::max(limit_price, open.limit_price.value_or(0.0));
+        }
+    };
+
+    [[nodiscard]] auto project(const string& symbol,
+                               const Working& working) const -> optional<Position> {
+        const Position* held = actual_.find_position(symbol);
+        const double current = held != nullptr ? held->quantity : 0.0;
+        double quantity = current;
+        if (symbol == order_.symbol) {
+            quantity += order_.side == OrderSide::Buy ? working.buys : -working.sells;
+        } else {
+            for (const double outcome : {current + working.buys, current - working.sells}) {
+                if (std::abs(outcome) > std::abs(quantity)) {
+                    quantity = outcome;
+                }
+            }
+        }
+        if (quantity == current) {
+            return held != nullptr ? optional{*held} : std::nullopt;
+        }
+
+        Position projected;
+        if (held != nullptr) {
+            projected = *held;
+        } else {
+            projected.symbol = symbol;
+            auto info = instruments_.find(symbol);
+            projected.currency =
+                info != instruments_.end() ? info->second.currency : actual_.base_currency();
+        }
+        projected.quantity = quantity;
+        if (!(projected.market_price > 0.0)) {
+            projected.market_price = actual_.last_price(symbol);
+        }
+        // The new order's own symbol is left unpriced here: the risk engine then
+        // values it at that order's limit.
+        if (!(projected.market_price > 0.0) && symbol != order_.symbol) {
+            projected.market_price = working.limit_price;
+        }
+        return projected;
+    }
+
+    const Portfolio& actual_;
+    const BacktestExecutionEngine& execution_;
+    const map<string, finkit::risk::InstrumentRiskInfo>& instruments_;
+    const Order& order_;
+    mutable optional<map<string, Position>> positions_;
+};
+
+} // namespace finkit::backtest::detail
+
+export namespace finkit::backtest {
+
 // ============================================================================
 // Backtest Engine
 // ============================================================================
@@ -192,6 +327,7 @@ public:
         // Main loop
         ql::Date prev_date = config_.start_date;
         bool first_batch = true;
+        bool day_start_due = false; // on_trading_day_start not yet called for this day
         vector<BarEvent> batch;
         vector<Fill> fills;
 
@@ -202,6 +338,9 @@ public:
 
             const ql::Date current_date = to_ql_date(now);
             ctx.current_date = current_date;
+            // Also expires Day orders of earlier sessions, before anything below can
+            // see them.
+            execution_engine_.set_time(now);
 
             const bool new_day = current_date != prev_date;
             if (new_day && day_has_bars) {
@@ -224,10 +363,8 @@ public:
                 // Accrue overnight borrow on short positions before marking the new
                 // day, so fees use each short's last-marked (previous-day) value.
                 account_event |= accrue_borrow_costs(prev_date, current_date);
-                for (auto& strategy : strategies_) {
-                    strategy->on_trading_day_start(current_date, ctx);
-                }
                 prev_date = current_date;
+                day_start_due = true;
             }
 
             // Process delistings whose delist time engine time has now passed.
@@ -240,6 +377,14 @@ public:
             }
             if (batch.empty() && !account_event) {
                 continue;
+            }
+
+            // After delistings, so strategies plan the day on the book they really
+            // have. A day without tradeable bars or account events never starts.
+            if (std::exchange(day_start_due, false)) {
+                for (auto& strategy : strategies_) {
+                    strategy->on_trading_day_start(current_date, ctx);
+                }
             }
 
             // Mark the whole batch, then match it against working orders.
@@ -491,23 +636,35 @@ private:
         // engine had to respond to (distinct from `orders_rejected`, which counts
         // pre-trade rejections).
         result_.risk_breaches += static_cast<int>(actions.size());
+        using Action = finkit::risk::RiskActionEvent::Action;
         for (const auto& action : actions) {
             for (auto& strategy : strategies_) {
                 strategy->on_risk_action(action, ctx);
             }
-            if (action.action != finkit::risk::RiskActionEvent::Action::Liquidate) {
+            if (action.action != Action::Liquidate && action.action != Action::Halt) {
                 continue;
             }
 
-            // Clear the way first: a resting order that fills alongside the
-            // liquidation order would flip or re-open the position.
+            // Neither state admits new risk, but orders accepted earlier would still
+            // fill: against a liquidated position they flip or re-open it, in any
+            // other symbol they open a fresh one.
+            for (const auto& open : execution_engine_.get_open_orders()) {
+                if (!open.is_risk_liquidation) {
+                    (void)execution_engine_.cancel_order(open.id);
+                }
+            }
+            if (action.action == Action::Halt) {
+                continue;
+            }
+
             for (const auto& symbol : action.affected_symbols) {
+                // Superseded by the liquidation order generated now.
                 for (const auto& open : execution_engine_.get_open_orders(symbol)) {
                     (void)execution_engine_.cancel_order(open.id);
                 }
                 liquidating_symbols_.push_back(symbol);
+                liquidation_active_ = true;
             }
-            liquidation_active_ = true;
             if (!action.generated_orders.empty()) {
                 result_.forced_liquidations++;
             }
@@ -563,6 +720,11 @@ private:
     }
 
     auto submit_order(Order order) -> OrderId {
+        if (!(std::isfinite(order.quantity) && order.quantity > 0.0)) {
+            result_.orders_rejected++;
+            return OrderId{0};
+        }
+
         // Universe gate: reject orders for symbols outside their listing window.
         if (!symbol_active(order.symbol, last_bar_time_)) {
             result_.orders_rejected++;
@@ -582,11 +744,11 @@ private:
                 // sells submitted before any fills would each pass individually
                 // and together push the position short.
                 double pending_sells = 0.0;
-                for (const auto& open : execution_engine_.get_open_orders(order.symbol)) {
+                execution_engine_.visit_open_orders(order.symbol, [&](const Order& open) {
                     if (open.side == finkit::trading::OrderSide::Sell) {
                         pending_sells += open.quantity - open.filled_quantity;
                     }
-                }
+                });
                 if (current_qty - pending_sells - order.quantity < -1e-10) {
                     // resulting qty would be short
                     result_.orders_rejected++;
@@ -597,8 +759,14 @@ private:
             }
         }
 
-        // Pre-trade risk check
-        auto risk_result = risk_engine_->check_pre_trade(order, portfolio_, *fx_provider_);
+        // Pre-trade risk check, counting orders already working. A forced liquidation
+        // is sized to the actual position and must be judged against exactly that.
+        const detail::ProjectedPortfolio projected(portfolio_, execution_engine_,
+                                                   config_.risk.instrument_info, order);
+        const finkit::risk::IPortfolio& book =
+            order.is_risk_liquidation ? static_cast<const finkit::risk::IPortfolio&>(portfolio_)
+                                      : projected;
+        auto risk_result = risk_engine_->check_pre_trade(order, book, *fx_provider_);
 
         if (risk_result.decision == RiskDecision::Reject) {
             result_.orders_rejected++;
