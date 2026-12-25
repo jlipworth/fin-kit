@@ -1,6 +1,9 @@
+#include <algorithm>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -160,8 +163,8 @@ TEST(RiskTest, ParametricVarSizeMismatch) {
 TEST(RiskTest, MonteCarloVarConvergesToParametric) {
     auto cov = make_fixture_cov();
     std::vector<double> w = {100.0, 200.0};
-    auto r = monte_carlo_var(
-        w, cov, VaRConfig{.confidence = 0.95, .num_simulations = 200000, .seed = 42});
+    auto r = monte_carlo_var(w, cov,
+                             VaRConfig{.confidence = 0.95, .num_simulations = 200000, .seed = 42});
     EXPECT_TRUE(r.success);
     EXPECT_NEAR(r.var, 10.9107, 0.35);
     EXPECT_NEAR(r.expected_shortfall, 13.6825, 0.5);
@@ -187,6 +190,93 @@ TEST(RiskTest, MonteCarloVarRejectsNonPositiveDefinite) {
     auto r = monte_carlo_var(w, cov, VaRConfig{.confidence = 0.95});
     EXPECT_FALSE(r.success);
     EXPECT_NE(r.error_message.find("positive definite"), std::string::npos);
+}
+
+// ============================================================================
+// Singular (positive semi-definite) covariance
+// ============================================================================
+
+TEST(RiskTest, MonteCarloVarAcceptsSingularCovariance) {
+    // Perfectly correlated assets, vols 2% and 3%: rank 1, so Cholesky fails.
+    CovarianceMatrix cov{.matrix = {{4e-4, 6e-4}, {6e-4, 9e-4}},
+                         .symbols = {"A", "B"},
+                         .observations = 250,
+                         .lookback_days = std::nullopt};
+    const VaRConfig cfg{.confidence = 0.95, .num_simulations = 100000};
+    std::vector<double> w = {100.0, 200.0}; // sigma = 2 + 6 = 8
+    auto mc = monte_carlo_var(w, cov, cfg);
+    ASSERT_TRUE(mc.success) << mc.error_message;
+    EXPECT_NEAR(mc.var, parametric_var(w, cov, cfg).var, 0.25);
+    // A perfect hedge carries no risk at all.
+    std::vector<double> hedged = {300.0, -200.0};
+    auto h = monte_carlo_var(hedged, cov, cfg);
+    ASSERT_TRUE(h.success);
+    EXPECT_NEAR(h.var, 0.0, 1e-6);
+
+    cov.matrix = {{0.0, 0.0}, {0.0, 0.0}};
+    auto zero = monte_carlo_var(w, cov, cfg);
+    ASSERT_TRUE(zero.success);
+    EXPECT_DOUBLE_EQ(zero.var, 0.0);
+}
+
+// ============================================================================
+// Input validation: malformed inputs fail cleanly in every estimator
+// ============================================================================
+
+TEST(RiskTest, VarRejectsInvalidHorizon) {
+    const std::vector<double> pnl = {-1.0, 0.0, 1.0};
+    const std::vector<double> w = {100.0, 200.0};
+    for (double horizon : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                           std::numeric_limits<double>::infinity()}) {
+        const VaRConfig cfg{.horizon_days = horizon};
+        EXPECT_FALSE(historical_var(pnl, cfg).success) << horizon;
+        EXPECT_FALSE(parametric_var(w, make_fixture_cov(), cfg).success) << horizon;
+        EXPECT_FALSE(monte_carlo_var(w, make_fixture_cov(), cfg).success) << horizon;
+    }
+}
+
+TEST(RiskTest, VarRejectsNonFiniteAndRaggedInputs) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    for (double bad : {nan, inf, -inf}) {
+        EXPECT_FALSE(historical_var(std::vector<double>{-1.0, bad, 1.0}).success);
+        EXPECT_FALSE(parametric_var(std::vector<double>{100.0, bad}, make_fixture_cov()).success);
+        EXPECT_FALSE(monte_carlo_var(std::vector<double>{100.0, bad}, make_fixture_cov()).success);
+        auto cov = make_fixture_cov();
+        cov.matrix[0][1] = bad;
+        EXPECT_FALSE(parametric_var(std::vector<double>{1.0, 1.0}, cov).success);
+        EXPECT_FALSE(monte_carlo_var(std::vector<double>{1.0, 1.0}, cov).success);
+    }
+    auto ragged = make_fixture_cov();
+    ragged.matrix[1].pop_back(); // previously read out of bounds
+    auto r = parametric_var(std::vector<double>{1.0, 1.0}, ragged);
+    EXPECT_FALSE(r.success);
+    EXPECT_NE(r.error_message.find("square"), std::string::npos);
+    EXPECT_FALSE(monte_carlo_var(std::vector<double>{1.0, 1.0}, ragged).success);
+}
+
+// The tail selection must agree with a full sort.
+TEST(RiskTest, HistoricalVarMatchesFullSort) {
+    std::mt19937_64 rng{11};
+    std::normal_distribution<double> nd{0.0, 100.0};
+    for (size_t n : {2u, 7u, 100u, 1001u}) {
+        std::vector<double> pnl(n);
+        std::generate(pnl.begin(), pnl.end(), [&] { return std::round(nd(rng)); }); // with ties
+        auto sorted = pnl;
+        std::sort(sorted.begin(), sorted.end());
+        for (double confidence : {0.05, 0.5, 0.9, 0.975}) {
+            const auto k = static_cast<size_t>(
+                std::max(1.0, std::ceil((1.0 - confidence) * static_cast<double>(n) - 1e-9)));
+            double tail = 0.0;
+            for (size_t i = 0; i < k; ++i) {
+                tail -= sorted[i];
+            }
+            auto r = historical_var(pnl, VaRConfig{.confidence = confidence});
+            ASSERT_TRUE(r.success);
+            EXPECT_DOUBLE_EQ(r.var, -sorted[k - 1]);
+            EXPECT_NEAR(r.expected_shortfall, tail / static_cast<double>(k), 1e-9);
+        }
+    }
 }
 
 } // namespace

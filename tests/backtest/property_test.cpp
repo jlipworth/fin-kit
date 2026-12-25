@@ -9,6 +9,8 @@
 /// On an invariant violation the test emits the seed, the iteration, and the
 /// minimal state needed to reproduce and understand the breach, then fails.
 
+#include "../test_helpers.hpp"
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,16 +43,13 @@ namespace ql = QuantLib;
 
 /// Round to cents so fills use exact 2-decimal prices/commissions; this keeps
 /// float accumulation well under the 1e-6 tolerance across a bounded sequence.
-auto round2(double x) -> double { return std::round(x * 100.0) / 100.0; }
+auto round2(double x) -> double {
+    return std::round(x * 100.0) / 100.0;
+}
 
-/// Fixed base timestamp (2024-01-02, local time — matches the other test files).
+/// Fixed base timestamp.
 auto base_ts() -> Timestamp {
-    std::tm tm{};
-    tm.tm_year = 2024 - 1900;
-    tm.tm_mon = 0;
-    tm.tm_mday = 2;
-    auto tp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
-    return std::chrono::time_point_cast<std::chrono::nanoseconds>(tp);
+    return finkit::test::make_timestamp(2024, 1, 2);
 }
 
 /// `base` advanced by whole calendar days (24h steps).
@@ -58,7 +57,9 @@ auto ts_plus_days(Timestamp base, int days) -> Timestamp {
     return base + std::chrono::hours(24 * days);
 }
 
-auto side_name(OrderSide s) -> const char* { return s == OrderSide::Buy ? "BUY" : "SELL"; }
+auto side_name(OrderSide s) -> const char* {
+    return s == OrderSide::Buy ? "BUY" : "SELL";
+}
 
 // ============================================================================
 // Property 1 — Portfolio invariants under random fill sequences
@@ -220,9 +221,7 @@ public:
     auto name() const -> std::string override { return "RandomOrder"; }
     auto id() const -> std::string override { return "rand_order_" + sym_; }
 
-    void on_start(StrategyContext& ctx) override {
-        prev_hwm_ = ctx.portfolio.high_water_mark();
-    }
+    void on_start(StrategyContext& ctx) override { prev_hwm_ = ctx.portfolio.high_water_mark(); }
 
     void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
         ++bars_seen_;
@@ -350,17 +349,17 @@ TEST(PropertyTest, FullEngineRunInvariants) {
             std::ostringstream os;
             os << "iteration " << it << " (seed=" << seed << ", n_bars=" << n_bars
                << ", comm/sh=" << commission_per_share << ", slip=" << slippage_bps << "): " << what
-               << "\n  submitted=" << strat->orders_submitted() << " total_trades=" << r.total_trades
-               << " orders_rejected=" << r.orders_rejected
+               << "\n  submitted=" << strat->orders_submitted()
+               << " total_trades=" << r.total_trades << " orders_rejected=" << r.orders_rejected
                << " forced_liquidations=" << r.forced_liquidations
-               << " synthetic_fills=" << strat->synthetic_fills()
-               << " final_nav=" << r.final_nav;
+               << " synthetic_fills=" << strat->synthetic_fills() << " final_nav=" << r.final_nav;
             return os.str();
         };
 
         // No synthetic settlement trades in this configuration, so total_trades
         // is exactly the count of genuine order fills.
-        ASSERT_EQ(strat->synthetic_fills(), 0) << fail_ctx("unexpected synthetic (order_id 0) fill");
+        ASSERT_EQ(strat->synthetic_fills(), 0)
+            << fail_ctx("unexpected synthetic (order_id 0) fill");
         ASSERT_EQ(r.forced_liquidations, 0) << fail_ctx("unexpected forced liquidation");
         ASSERT_TRUE(r.delisting_events.empty()) << fail_ctx("unexpected delisting event");
 
@@ -444,8 +443,8 @@ public:
                 std::uniform_int_distribution<int> side_d(0, 1);
                 side = side_d(gen_) != 0 ? OrderSide::Sell : OrderSide::Buy;
             }
-            ctx.submit_order(make_market_order(bar.symbol, side, static_cast<double>(qty_d(gen_)),
-                                               id()));
+            ctx.submit_order(
+                make_market_order(bar.symbol, side, static_cast<double>(qty_d(gen_)), id()));
         }
     }
 
@@ -627,14 +626,12 @@ TEST(PropertyTest, RealismBorrowCostInvariants) {
 
         // Always non-negative.
         if (r.borrow_cost_paid < 0.0) {
-            FAIL() << "iteration " << it << " (seed=" << seed
-                   << ", allow_short=" << allow_short
+            FAIL() << "iteration " << it << " (seed=" << seed << ", allow_short=" << allow_short
                    << "): borrow_cost_paid < 0: " << r.borrow_cost_paid;
         }
         // Exactly 0 whenever no short position ever existed.
         if (!strat->any_short() && r.borrow_cost_paid != 0.0) {
-            FAIL() << "iteration " << it << " (seed=" << seed
-                   << ", allow_short=" << allow_short
+            FAIL() << "iteration " << it << " (seed=" << seed << ", allow_short=" << allow_short
                    << "): no short occurred yet borrow_cost_paid=" << r.borrow_cost_paid;
         }
     }

@@ -6,11 +6,16 @@
 
 module;
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <functional>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <ql/quantlib.hpp>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -152,25 +157,41 @@ private:
 /// Simple moving average crossover strategy
 class MACrossoverStrategy : public IStrategy {
 public:
+    /// @throws std::invalid_argument unless 0 < fast_period <= slow_period
     MACrossoverStrategy(string symbol, int fast_period, int slow_period)
-        : symbol_(std::move(symbol)), fast_period_(fast_period), slow_period_(slow_period) {}
+        : symbol_(std::move(symbol)) {
+        if (fast_period <= 0 || fast_period > slow_period) {
+            throw std::invalid_argument("MACrossover requires 0 < fast_period <= slow_period");
+        }
+        fast_period_ = static_cast<std::size_t>(fast_period);
+        window_.resize(static_cast<std::size_t>(slow_period));
+    }
 
     [[nodiscard]] auto name() const -> string override { return "MACrossover"; }
 
     [[nodiscard]] auto id() const -> string override { return "ma_crossover_" + symbol_; }
 
+    void on_start(StrategyContext& /*ctx*/) override {
+        std::fill(window_.begin(), window_.end(), 0.0);
+        next_ = 0;
+        warm_ = false;
+        fast_sum_ = 0.0;
+        slow_sum_ = 0.0;
+        is_long_ = false;
+    }
+
     void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
         if (bar.symbol != symbol_)
             return;
 
-        prices_.push_back(bar.close);
+        push_price(bar.close);
 
         // Need enough data for slow MA
-        if (prices_.size() < static_cast<size_t>(slow_period_))
+        if (!warm_)
             return;
 
-        double fast_ma = calculate_ma(fast_period_);
-        double slow_ma = calculate_ma(slow_period_);
+        double fast_ma = fast_sum_ / static_cast<double>(fast_period_);
+        double slow_ma = slow_sum_ / static_cast<double>(window_.size());
 
         auto pos = ctx.portfolio.position(symbol_);
         double current_qty = pos ? pos->quantity : 0.0;
@@ -207,19 +228,33 @@ public:
     }
 
 private:
-    [[nodiscard]] auto calculate_ma(int period) const -> double {
-        double sum = 0.0;
-        size_t start = prices_.size() - static_cast<size_t>(period);
-        for (size_t i = start; i < prices_.size(); ++i) {
-            sum += prices_[i];
+    /// Roll one price into the ring buffer and both running sums.
+    void push_price(double price) {
+        const std::size_t n = window_.size();
+        slow_sum_ += price - window_[next_];
+        // Price leaving the fast window (0 while still filling: no such price).
+        const std::size_t leaving = (next_ + n - fast_period_) % n;
+        fast_sum_ += price - window_[leaving];
+        window_[next_] = price;
+        next_ = (next_ + 1) % n;
+
+        if (next_ == 0) {
+            // Once per full turn, re-sum exactly so that rounding error (or a
+            // NaN price) cannot persist in the running sums.
+            warm_ = true;
+            const auto fast_begin = window_.end() - static_cast<std::ptrdiff_t>(fast_period_);
+            slow_sum_ = std::accumulate(window_.begin(), window_.end(), 0.0);
+            fast_sum_ = std::accumulate(fast_begin, window_.end(), 0.0);
         }
-        return sum / static_cast<double>(period);
     }
 
     string symbol_;
-    int fast_period_;
-    int slow_period_;
-    vector<double> prices_;
+    std::size_t fast_period_{0};
+    vector<double> window_; // Last slow_period closes, as a ring
+    std::size_t next_{0};   // Slot holding the oldest close, overwritten next
+    bool warm_{false};      // window_ has been filled once
+    double fast_sum_{0.0};
+    double slow_sum_{0.0};
     bool is_long_{false};
 };
 

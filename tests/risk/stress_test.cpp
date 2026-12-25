@@ -35,18 +35,16 @@ auto make_book() -> std::map<std::string, Position> {
 }
 
 auto make_info() -> std::map<std::string, InstrumentRiskInfo> {
-    return {{"AAPL",
-             InstrumentRiskInfo{.asset_class = AssetClass::Equity,
-                                .currency = Currency::USD,
-                                .sector = "Tech",
-                                .adv = 0.0,
-                                .duration = 0.0}},
-            {"BUND",
-             InstrumentRiskInfo{.asset_class = AssetClass::Bond,
-                                .currency = Currency::EUR,
-                                .sector = "Govt",
-                                .adv = 0.0,
-                                .duration = 8.0}}};
+    return {{"AAPL", InstrumentRiskInfo{.asset_class = AssetClass::Equity,
+                                        .currency = Currency::USD,
+                                        .sector = "Tech",
+                                        .adv = 0.0,
+                                        .duration = 0.0}},
+            {"BUND", InstrumentRiskInfo{.asset_class = AssetClass::Bond,
+                                        .currency = Currency::EUR,
+                                        .sector = "Govt",
+                                        .adv = 0.0,
+                                        .duration = 8.0}}};
 }
 
 // ============================================================================
@@ -129,6 +127,48 @@ TEST(RiskTest, StressShortPositionGains) {
     auto r = apply_scenario(s, positions, info, fx, 100000.0);
     // (-100 * 150) * -0.40 = +6000
     EXPECT_DOUBLE_EQ(r.total_pnl, 6000.0);
+}
+
+// An FX shock scoped to a symbol moves nothing if that symbol is already in the
+// base currency, and never applies to a different currency than the one named.
+TEST(RiskTest, StressSymbolScopedFxShock) {
+    auto positions = make_book();
+    auto info = make_info();
+    StaticFXProvider fx;
+    fx.set_rate(Currency::EUR, Currency::USD, 1.10);
+    auto pnl = [&](const char* symbol, std::optional<Currency> ccy) {
+        Shock shock;
+        shock.type = ShockType::FXPct;
+        shock.value = -0.10;
+        shock.symbol = symbol;
+        shock.currency = ccy;
+        Scenario s;
+        s.shocks.push_back(shock);
+        return apply_scenario(s, positions, info, fx, 30000.0).total_pnl;
+    };
+    EXPECT_DOUBLE_EQ(pnl("AAPL", Currency::EUR), 0.0); // previously -1500
+    EXPECT_DOUBLE_EQ(pnl("AAPL", std::nullopt), 0.0);
+    EXPECT_NEAR(pnl("BUND", Currency::EUR), -550.0, 1e-9);
+    EXPECT_NEAR(pnl("BUND", std::nullopt), -550.0, 1e-9);
+    EXPECT_DOUBLE_EQ(pnl("BUND", Currency::GBP), 0.0);
+}
+
+TEST(RiskTest, RunScenariosMatchesApplyScenario) {
+    auto positions = make_book();
+    positions["FLAT"] = make_position("FLAT", 0.0, 10.0);
+    auto info = make_info();
+    StaticFXProvider fx;
+    fx.set_rate(Currency::EUR, Currency::USD, 1.10);
+    const auto scenarios = predefined_scenarios();
+    const auto all = run_scenarios(scenarios, positions, info, fx, 30000.0);
+    ASSERT_EQ(all.size(), scenarios.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+        const auto one = apply_scenario(scenarios[i], positions, info, fx, 30000.0);
+        EXPECT_EQ(all[i].scenario_name, scenarios[i].name);
+        EXPECT_DOUBLE_EQ(all[i].total_pnl, one.total_pnl);
+        EXPECT_DOUBLE_EQ(all[i].pnl_pct_of_nav, one.pnl_pct_of_nav);
+        EXPECT_EQ(all[i].impacts.size(), 2u); // flat positions are omitted
+    }
 }
 
 } // namespace

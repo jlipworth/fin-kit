@@ -73,38 +73,44 @@ struct RiskActionEvent {
 // Limit Configuration
 // ============================================================================
 
-/// Per-symbol position limits
+/// Per-symbol position limits. Orders that shrink a position without crossing
+/// zero are never blocked by these.
 struct PositionLimits {
-    double max_quantity{0};            // Max shares/contracts (0 = unlimited)
-    double max_notional{0};            // Max $ value (0 = unlimited)
+    double max_quantity{0};            // Max shares/contracts (0 = unlimited); orders are reduced
+    double max_notional{0};            // Max value in portfolio base ccy (0 = unlimited)
     double max_concentration_pct{1.0}; // Max % of NAV in single position
 };
 
-/// Portfolio-level exposure limits
+/// Portfolio-level exposure limits, in portfolio base currency (0 = unlimited).
+/// An order is rejected when it would leave a measure above its limit AND makes
+/// that measure worse.
 struct PortfolioLimits {
     double max_gross_exposure{0}; // Sum of absolute notionals
     double max_net_exposure{0};   // |Long - Short|
     double max_leverage{0};       // Gross / NAV
-    double max_long_exposure{0};
-    double max_short_exposure{0};
+    double max_long_exposure{0};  // Sum of long notionals
+    double max_short_exposure{0}; // Sum of |short| notionals
 };
 
 /// P&L-based limits
 struct PnLLimits {
     double max_drawdown_pct{1.0};      // From high-water mark (1.0 = 100%)
-    double max_daily_loss_pct{1.0};    // Daily loss limit
-    double max_trade_loss_pct{1.0};    // Per-trade stop loss
-    double max_position_loss_pct{1.0}; // Per-position stop loss
+    double max_daily_loss_pct{1.0};    // Loss vs start-of-(UTC)-day NAV; once breached only
+                                       // reducing orders pass until the next day (1.0 = disabled)
+    double max_trade_loss_pct{1.0};    // Per-trade stop loss. NOT ENFORCED by StandardRiskEngine
+    double max_position_loss_pct{1.0}; // Per-position stop loss. NOT ENFORCED (as above)
 };
 
-/// Value at Risk limits
+/// Value at Risk limits. NOT ENFORCED by StandardRiskEngine: no return history
+/// or covariance reaches the engine. Use finkit.risk:var and check externally.
 struct VaRLimits {
     double max_var_1d_99{0};  // 1-day 99% VaR limit
     double max_var_10d_99{0}; // 10-day 99% VaR limit
     double max_expected_shortfall{0};
 };
 
-/// Greeks/sensitivity limits
+/// Greeks/sensitivity limits. NOT ENFORCED by StandardRiskEngine: positions
+/// carry no Greeks.
 struct GreeksLimits {
     double max_delta{0}; // Net delta
     double max_gamma{0};
@@ -161,7 +167,8 @@ enum class BreachPolicy {
     Halt       // Stop backtest/trading
 };
 
-/// Handler for a specific limit breach
+/// Handler for a specific limit breach. NOT CONSULTED by StandardRiskEngine,
+/// whose response to each limit is fixed (see PositionLimits / PortfolioLimits).
 struct BreachHandler {
     string limit_name;
     BreachPolicy policy{BreachPolicy::Reject};

@@ -29,6 +29,17 @@ using finkit::types::Currency;
 using finkit::types::Timestamp;
 
 // ============================================================================
+// Time Helpers
+// ============================================================================
+
+/// UTC calendar day of a timestamp, as days since 1970-01-01. All day-boundary
+/// logic (Day TIF, daily returns, borrow accrual, daily-loss limits) uses this
+/// one definition, so results do not depend on the host timezone or DST.
+[[nodiscard]] auto utc_day_number(Timestamp ts) -> int {
+    return static_cast<int>(std::chrono::floor<std::chrono::days>(ts).time_since_epoch().count());
+}
+
+// ============================================================================
 // Order Types
 // ============================================================================
 
@@ -63,28 +74,38 @@ struct Order {
     double filled_quantity{0.0};
     double avg_fill_price{0.0};
     optional<string> rejection_reason;
+
+    /// Set only by a risk engine on the forced-liquidation orders it generates.
+    /// The backtest engine clears it on every strategy-submitted order, so it
+    /// cannot be used to opt out of risk checks.
+    bool is_risk_liquidation{false};
+
+    /// Day TIF bookkeeping owned by the execution engine: UTC day number (see
+    /// utc_day_number) of the first session this order was eligible to trade.
+    optional<int> day_order_date;
 };
 
-/// Order creation helper
-auto make_market_order(string symbol, OrderSide side, double qty,
-                       string strategy_id = "") -> Order {
+/// Order creation helpers. These are pure: created_at is whatever the caller
+/// passes (default epoch). The execution engine stamps it on submission.
+auto make_market_order(string symbol, OrderSide side, double qty, string strategy_id = "",
+                       Timestamp created_at = {}) -> Order {
     return Order{.symbol = std::move(symbol),
                  .side = side,
                  .type = OrderType::Market,
                  .quantity = qty,
                  .strategy_id = std::move(strategy_id),
-                 .created_at = std::chrono::system_clock::now()};
+                 .created_at = created_at};
 }
 
 auto make_limit_order(string symbol, OrderSide side, double qty, double price,
-                      string strategy_id = "") -> Order {
+                      string strategy_id = "", Timestamp created_at = {}) -> Order {
     return Order{.symbol = std::move(symbol),
                  .side = side,
                  .type = OrderType::Limit,
                  .quantity = qty,
                  .limit_price = price,
                  .strategy_id = std::move(strategy_id),
-                 .created_at = std::chrono::system_clock::now()};
+                 .created_at = created_at};
 }
 
 // ============================================================================
@@ -116,13 +137,18 @@ struct Position {
     double avg_cost{0.0}; // In instrument's currency
     double market_price{0.0};
     Currency currency{Currency::USD};
-    double realized_pnl{0.0};
+    double realized_pnl{0.0}; // Gross of commissions
     Timestamp last_updated;
+    double commissions_paid{0.0}; // Cumulative commissions on this symbol's fills
 
     [[nodiscard]] auto notional() const -> double { return std::abs(quantity * market_price); }
 
     [[nodiscard]] auto unrealized_pnl() const -> double {
         return quantity * (market_price - avg_cost);
+    }
+
+    [[nodiscard]] auto net_realized_pnl() const -> double {
+        return realized_pnl - commissions_paid;
     }
 
     [[nodiscard]] auto is_long() const -> bool { return quantity > 0; }
@@ -181,11 +207,17 @@ public:
     }
 
     void apply_fill(const Fill& fill) {
+        // A non-positive (or NaN) quantity is not an execution.
+        if (!(fill.quantity > 0.0)) {
+            return;
+        }
+
         // A terminal order accepts no fills: a late fill must not resurrect a
-        // cancelled/rejected order into PartialFill/Filled.
+        // cancelled/rejected order, nor overfill one that is already complete.
         if (auto it = orders_.find(fill.order_id); it != orders_.end()) {
             if (it->second.status == OrderStatus::Cancelled ||
-                it->second.status == OrderStatus::Rejected) {
+                it->second.status == OrderStatus::Rejected ||
+                it->second.status == OrderStatus::Filled) {
                 return;
             }
         }
@@ -196,8 +228,6 @@ public:
         // Update order
         if (auto it = orders_.find(fill.order_id); it != orders_.end()) {
             it->second.filled_quantity += fill.quantity;
-            // Guard the weighted average against a zero-quantity fill on an
-            // unfilled order (0/0 would poison avg_fill_price with NaN).
             if (it->second.filled_quantity > 1e-10) {
                 double old_value =
                     it->second.avg_fill_price * (it->second.filled_quantity - fill.quantity);

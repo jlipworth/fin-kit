@@ -10,11 +10,10 @@ module;
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <ctime>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 export module finkit.trading:engine;
@@ -23,10 +22,10 @@ import :types;
 
 export namespace finkit::trading {
 
-using std::map;
 using std::optional;
 using std::string;
 using std::unique_ptr;
+using std::unordered_map;
 using std::vector;
 
 // ============================================================================
@@ -112,7 +111,13 @@ public:
     }
 };
 
-/// Fill at next bar open (more realistic for market orders)
+/// Fill at next bar open (more realistic for market orders).
+///
+/// Order types that cannot execute at the open use the earliest price that is
+/// actually attainable:
+///  - Stop / StopLimit: the open if the bar gapped through the stop, else the
+///    stop itself (filling an intra-bar trigger at the open would be look-ahead)
+///  - MOC / LOC: the bar close
 class NextBarOpenFillModel : public IFillModel {
 public:
     [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar,
@@ -126,28 +131,49 @@ public:
             return std::nullopt;
         }
 
-        // Use open price for next-bar fills
-        double fill_price = bar.open;
+        const bool is_buy = order.side == OrderSide::Buy;
+        const bool on_close = order.type == OrderType::MOC || order.type == OrderType::LOC;
+        const bool has_stop =
+            (order.type == OrderType::Stop || order.type == OrderType::StopLimit) &&
+            order.stop_price.has_value();
 
-        double slippage = fill_price * slippage_bps / 10000.0;
-        if (order.side == OrderSide::Buy) {
-            fill_price += slippage;
-        } else {
-            fill_price -= slippage;
+        double base_price = bar.open;
+        if (on_close) {
+            base_price = bar.close;
+        } else if (has_stop) {
+            base_price = is_buy ? std::max(bar.open, *order.stop_price)
+                                : std::min(bar.open, *order.stop_price);
         }
 
-        // For limit-constrained orders, check if the limit was reached in this bar
+        const double slippage = base_price * slippage_bps / 10000.0;
+        double fill_price = is_buy ? base_price + slippage : base_price - slippage;
+
         if (has_limit_semantics(order.type) && order.limit_price) {
-            if (order.side == OrderSide::Buy) {
-                if (bar.low > *order.limit_price) {
+            const double limit = *order.limit_price;
+            auto through_limit = [&](double price) {
+                return is_buy ? price > limit : price < limit;
+            };
+            if (on_close) {
+                // Trades only at the close: no intra-bar price can rescue it.
+                if (through_limit(fill_price)) {
                     return std::nullopt;
                 }
-                fill_price = std::min(fill_price, *order.limit_price);
             } else {
-                if (bar.high < *order.limit_price) {
-                    return std::nullopt;
+                if (through_limit(base_price)) {
+                    // Not marketable when it went live; was the limit reached
+                    // later in the bar? The bar's extreme proves that only if
+                    // the order was live from the open. For an intra-bar stop
+                    // trigger the extreme may precede the trigger, so only the
+                    // close is known to come after it.
+                    const bool triggered_intrabar =
+                        has_stop &&
+                        (is_buy ? bar.open < *order.stop_price : bar.open > *order.stop_price);
+                    const double extreme = is_buy ? bar.low : bar.high;
+                    if (through_limit(triggered_intrabar ? bar.close : extreme)) {
+                        return std::nullopt;
+                    }
                 }
-                fill_price = std::max(fill_price, *order.limit_price);
+                fill_price = is_buy ? std::min(fill_price, limit) : std::max(fill_price, limit);
             }
         }
 
@@ -227,47 +253,41 @@ public:
         new_order.filled_quantity = 0.0;
         new_order.avg_fill_price = 0.0;
         new_order.rejection_reason = std::nullopt;
+        new_order.day_order_date = std::nullopt;
 
         // Validate quantity: a non-positive (or NaN) quantity would produce a
         // zero-share "fill" with avg_fill_price = 0/0 downstream.
         if (!(new_order.quantity > 0.0)) {
             new_order.status = OrderStatus::Rejected;
             new_order.rejection_reason = "order quantity must be positive";
-            orders_[new_order.id] = new_order;
-            return new_order.id;
+        } else {
+            new_order.status = OrderStatus::Working;
+            working_by_symbol_[new_order.symbol].push_back(new_order.id);
         }
 
-        new_order.status = OrderStatus::Working;
-        orders_[new_order.id] = new_order;
-        working_orders_.push_back(new_order.id);
-
-        return new_order.id;
+        const OrderId id = new_order.id;
+        orders_.push_back(std::move(new_order)); // index == id - 1
+        fills_by_order_.emplace_back();
+        return id;
     }
 
     [[nodiscard]] auto cancel_order(OrderId id) -> bool override {
-        auto it = orders_.find(id);
-        if (it == orders_.end()) {
+        Order* order = find_order(id);
+        if (order == nullptr || !is_live(*order)) {
             return false;
         }
-
-        if (it->second.status == OrderStatus::Working ||
-            it->second.status == OrderStatus::PartialFill) {
-            it->second.status = OrderStatus::Cancelled;
-            remove_from_working(id);
-            return true;
-        }
-
-        return false;
+        order->status = OrderStatus::Cancelled;
+        remove_from_working(*order);
+        return true;
     }
 
     [[nodiscard]] auto modify_order(OrderId id, optional<double> new_qty,
                                     optional<double> new_price) -> bool override {
-        auto it = orders_.find(id);
         // Working AND partially filled orders are live and modifiable (cancel
         // already accepts both; refusing PartialFill here made a partially
         // filled order impossible to reprice).
-        if (it == orders_.end() || (it->second.status != OrderStatus::Working &&
-                                    it->second.status != OrderStatus::PartialFill)) {
+        Order* order = find_order(id);
+        if (order == nullptr || !is_live(*order)) {
             return false;
         }
 
@@ -275,51 +295,64 @@ public:
             if (!(*new_qty > 0.0)) {
                 return false; // same validation as submit_order
             }
-            it->second.quantity = *new_qty;
+            if (*new_qty < order->filled_quantity - 1e-10) {
+                return false; // cannot shrink below what has already executed
+            }
+            order->quantity = *new_qty;
         }
         if (new_price) {
             // Route the price to the field the order type actually consults:
             // a plain Stop has no limit price, so new_price moves its trigger.
-            if (it->second.type == OrderType::Stop) {
-                it->second.stop_price = *new_price;
+            if (order->type == OrderType::Stop) {
+                order->stop_price = *new_price;
             } else {
-                it->second.limit_price = *new_price;
+                order->limit_price = *new_price;
             }
+        }
+
+        // Shrinking to exactly the executed quantity completes the order; left
+        // working it would have nothing to fill and never leave the book.
+        if (order->filled_quantity > 1e-10 && order->quantity <= order->filled_quantity + 1e-10) {
+            order->status = OrderStatus::Filled;
+            remove_from_working(*order);
         }
 
         return true;
     }
 
     [[nodiscard]] auto get_order(OrderId id) -> optional<Order> override {
-        auto it = orders_.find(id);
-        return it != orders_.end() ? optional{it->second} : std::nullopt;
+        const Order* order = find_order(id);
+        return order != nullptr ? optional{*order} : std::nullopt;
     }
 
+    /// All open orders in submission order.
     [[nodiscard]] auto get_open_orders() -> vector<Order> override {
-        vector<Order> result;
-        for (const auto& id : working_orders_) {
-            if (auto it = orders_.find(id); it != orders_.end()) {
-                result.push_back(it->second);
-            }
+        vector<OrderId> ids;
+        for (const auto& [symbol, bucket] : working_by_symbol_) {
+            ids.insert(ids.end(), bucket.begin(), bucket.end());
         }
-        return result;
+        std::sort(ids.begin(), ids.end()); // ids are assigned in submission order
+        return collect(ids);
     }
 
     [[nodiscard]] auto get_open_orders(const string& symbol) -> vector<Order> override {
-        vector<Order> result;
-        for (const auto& id : working_orders_) {
-            if (auto it = orders_.find(id); it != orders_.end()) {
-                if (it->second.symbol == symbol) {
-                    result.push_back(it->second);
-                }
-            }
-        }
-        return result;
+        auto it = working_by_symbol_.find(symbol);
+        return it != working_by_symbol_.end() ? collect(it->second) : vector<Order>{};
     }
 
     [[nodiscard]] auto get_fills(OrderId id) -> vector<Fill> override {
-        auto it = fills_by_order_.find(id);
-        return it != fills_by_order_.end() ? it->second : vector<Fill>{};
+        return find_order(id) != nullptr ? fills_by_order_[id.id - 1] : vector<Fill>{};
+    }
+
+    /// Drop all orders, fills and ids; configuration and fill model are kept.
+    void reset() {
+        next_order_id_ = 1;
+        next_fill_id_ = 1;
+        current_time_ = Timestamp{};
+        orders_.clear();
+        working_by_symbol_.clear();
+        fills_by_order_.clear();
+        pending_fills_.clear();
     }
 
     [[nodiscard]] auto is_connected() -> bool override {
@@ -329,36 +362,31 @@ public:
     void on_bar(const BarEvent& bar) override {
         current_time_ = bar.timestamp;
 
-        // Try to fill working orders
-        vector<OrderId> to_remove;
+        // Only this symbol's working orders can trade on (or have their
+        // time-in-force consumed by) this bar.
+        auto bucket_it = working_by_symbol_.find(bar.symbol);
+        if (bucket_it == working_by_symbol_.end() || bucket_it->second.empty()) {
+            return;
+        }
+        auto& bucket = bucket_it->second;
+        const int bar_date = utc_day_number(bar.timestamp);
+        bool any_closed = false;
 
-        for (const auto& id : working_orders_) {
-            auto it = orders_.find(id);
-            if (it == orders_.end())
-                continue;
-
-            Order& order = it->second;
-
-            // Time-in-force is evaluated against bars the order can actually
-            // trade on (same-symbol bars only).
-            if (order.symbol != bar.symbol)
-                continue;
+        for (const auto& id : bucket) {
+            Order& order = orders_[id.id - 1];
 
             // Day orders live for the bars of ONE calendar date — the first
             // date on which they are eligible to trade (for daily-bar feeds,
             // an order submitted intraday works the next session). A bar on a
             // later date expires them unfilled.
             if (order.tif == TimeInForce::Day) {
-                int bar_date = civil_date(bar.timestamp);
-                auto de = day_order_date_.find(id);
-                if (de != day_order_date_.end() && bar_date > de->second) {
+                if (!order.day_order_date) {
+                    order.day_order_date = bar_date;
+                } else if (bar_date > *order.day_order_date) {
                     order.status = OrderStatus::Cancelled;
                     order.rejection_reason = "Day order expired";
-                    to_remove.push_back(id);
+                    any_closed = true;
                     continue;
-                }
-                if (de == day_order_date_.end()) {
-                    day_order_date_[id] = bar_date;
                 }
             }
 
@@ -412,7 +440,7 @@ public:
 
                 if (order.filled_quantity >= order.quantity - 1e-10) {
                     order.status = OrderStatus::Filled;
-                    to_remove.push_back(id);
+                    any_closed = true;
                 } else {
                     order.status = OrderStatus::PartialFill;
                     fill.is_partial = true;
@@ -420,7 +448,7 @@ public:
 
                 fill.cumulative_filled = order.filled_quantity;
 
-                fills_by_order_[id].push_back(fill);
+                fills_by_order_[id.id - 1].push_back(fill);
                 pending_fills_.push_back(fill);
             }
 
@@ -429,13 +457,13 @@ public:
             if ((order.tif == TimeInForce::IOC || order.tif == TimeInForce::FOK) &&
                 order.status != OrderStatus::Filled) {
                 order.status = OrderStatus::Cancelled;
-                to_remove.push_back(id);
+                any_closed = true;
             }
         }
 
-        // Remove filled orders from working list
-        for (const auto& id : to_remove) {
-            remove_from_working(id);
+        // Single stable pass: survivors keep their FIFO priority.
+        if (any_closed) {
+            std::erase_if(bucket, [this](OrderId id) { return !is_live(orders_[id.id - 1]); });
         }
     }
 
@@ -448,34 +476,35 @@ public:
     }
 
 private:
-    void remove_from_working(OrderId id) {
-        working_orders_.erase(std::remove(working_orders_.begin(), working_orders_.end(), id),
-                              working_orders_.end());
-        day_order_date_.erase(id);
+    [[nodiscard]] static auto is_live(const Order& order) -> bool {
+        return order.status == OrderStatus::Working || order.status == OrderStatus::PartialFill;
     }
 
-    /// Calendar date (yyyymmdd) of a timestamp, derived via localtime to match
-    /// the date convention used elsewhere in the codebase (and the mktime-built
-    /// timestamps in tests).
-    [[nodiscard]] static auto civil_date(Timestamp ts) -> int {
-        auto tt = std::chrono::system_clock::to_time_t(
-            std::chrono::time_point_cast<std::chrono::system_clock::duration>(ts));
-        std::tm tm_buf{};
-        localtime_r(&tt, &tm_buf);
-        return (tm_buf.tm_year + 1900) * 10000 + (tm_buf.tm_mon + 1) * 100 + tm_buf.tm_mday;
+    [[nodiscard]] auto find_order(OrderId id) -> Order* {
+        return id.id >= 1 && id.id <= orders_.size() ? &orders_[id.id - 1] : nullptr;
     }
 
-    [[nodiscard]] auto calculate_commission(const Fill& fill) const -> double {
-        double comm = 0.0;
-
-        if (config_.commission_per_share > 0) {
-            comm = config_.commission_per_share * std::abs(fill.quantity);
-        } else if (config_.commission_pct > 0) {
-            comm = config_.commission_pct * std::abs(fill.quantity * fill.price);
-        } else if (config_.commission_per_contract > 0) {
-            comm = config_.commission_per_contract * std::abs(fill.quantity);
+    [[nodiscard]] auto collect(const vector<OrderId>& ids) const -> vector<Order> {
+        vector<Order> result;
+        result.reserve(ids.size());
+        for (const auto& id : ids) {
+            result.push_back(orders_[id.id - 1]);
         }
+        return result;
+    }
 
+    void remove_from_working(const Order& order) {
+        if (auto it = working_by_symbol_.find(order.symbol); it != working_by_symbol_.end()) {
+            std::erase(it->second, order.id);
+        }
+    }
+
+    /// Configured commission components are additive (e.g. a per-share fee plus
+    /// an ad-valorem tax), with min_commission as a floor on the total.
+    [[nodiscard]] auto calculate_commission(const Fill& fill) const -> double {
+        const double per_unit = config_.commission_per_share + config_.commission_per_contract;
+        const double comm = per_unit * std::abs(fill.quantity) +
+                            config_.commission_pct * std::abs(fill.quantity * fill.price);
         return std::max(comm, config_.min_commission);
     }
 
@@ -486,11 +515,11 @@ private:
     uint64_t next_fill_id_{1};
     Timestamp current_time_;
 
-    map<OrderId, Order> orders_;
-    vector<OrderId> working_orders_;
-    map<OrderId, vector<Fill>> fills_by_order_;
+    // Order ids are dense and start at 1, so id - 1 indexes both vectors.
+    vector<Order> orders_;
+    vector<vector<Fill>> fills_by_order_;
+    unordered_map<string, vector<OrderId>> working_by_symbol_; // FIFO within each symbol
     vector<Fill> pending_fills_;
-    map<OrderId, int> day_order_date_; // Day-TIF: first eligible calendar date (yyyymmdd)
 };
 
 } // namespace finkit::trading

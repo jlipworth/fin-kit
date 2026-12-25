@@ -40,17 +40,19 @@ enum class ShockType {
     FXPct     // value = fractional move of `currency` vs base, e.g. -0.10 = ccy weakens 10%
 };
 
-/// A single shock. Filter semantics (checked in this order):
-///  - symbol set        -> applies only to that symbol
-///  - else asset_class  -> applies to positions of that asset class (PricePct/RateBp)
-///  - else               -> PricePct/RateBp apply to ALL positions
-///  - FXPct requires currency; applies to positions denominated in that currency
+/// A single shock. Filter semantics:
+///  - symbol set -> applies only to that symbol
+///  - PricePct/RateBp without a symbol -> positions of asset_class, or ALL
+///    positions if that is unset too
+///  - FXPct -> positions denominated in `currency`; required unless a symbol is
+///    set, in which case it defaults to that symbol's own currency. Base-currency
+///    positions carry no FX risk and are never shocked, symbol set or not.
 struct Shock {
     ShockType type{ShockType::PricePct};
     double value{0.0};
     optional<string> symbol;
     optional<AssetClass> asset_class;
-    optional<Currency> currency; // FXPct only; required for FXPct
+    optional<Currency> currency; // FXPct only
 };
 
 /// A named collection of shocks applied jointly (additively)
@@ -82,24 +84,91 @@ struct StressResult {
 // Same non-exported `detail` namespace idiom as risk-var.cppm.
 namespace finkit::risk::detail {
 
-[[nodiscard]] auto shock_matches(const Shock& shock, const string& symbol,
-                                 const InstrumentRiskInfo& ri, Currency base) -> bool {
-    if (shock.symbol) {
-        return *shock.symbol == symbol;
+/// The scenario-independent part of one open position.
+struct StressExposure {
+    const string* symbol; // Borrowed from the positions map
+    AssetClass asset_class;
+    Currency currency;
+    double duration;
+    double base_value; // Signed exposure, base ccy
+};
+
+[[nodiscard]] auto shock_matches(const Shock& shock, const StressExposure& e,
+                                 Currency base) -> bool {
+    if (shock.symbol && *shock.symbol != *e.symbol) {
+        return false;
     }
     if (shock.type == ShockType::FXPct) {
-        if (!shock.currency) {
-            return false; // malformed FX shock -> no-op
+        if (e.currency == base) {
+            return false; // base vs itself -> no-op
         }
-        if (*shock.currency == base) {
-            return false; // shocking base vs itself -> no-op
+        // Without a currency only a symbol-scoped shock is well-formed.
+        return shock.currency ? e.currency == *shock.currency : shock.symbol.has_value();
+    }
+    if (!shock.symbol && shock.asset_class) {
+        return e.asset_class == *shock.asset_class;
+    }
+    return true; // symbol matched, or unfiltered PricePct/RateBp
+}
+
+[[nodiscard]] auto stress_exposures(const map<string, Position>& positions,
+                                    const map<string, InstrumentRiskInfo>& info,
+                                    const IFXRateProvider& fx,
+                                    Currency base) -> vector<StressExposure> {
+    vector<StressExposure> exposures;
+    exposures.reserve(positions.size());
+    for (const auto& [symbol, pos] : positions) {
+        if (pos.is_flat()) {
+            continue;
         }
-        return ri.currency == *shock.currency;
+        StressExposure e{.symbol = &symbol,
+                         .asset_class = AssetClass::Equity,
+                         .currency = pos.currency,
+                         .duration = 0.0,
+                         .base_value = 0.0};
+        if (auto it = info.find(symbol); it != info.end()) {
+            e.asset_class = it->second.asset_class;
+            e.currency = it->second.currency;
+            e.duration = it->second.duration;
+        }
+        e.base_value = fx.convert(pos.quantity * pos.market_price, e.currency, base);
+        exposures.push_back(e);
     }
-    if (shock.asset_class) {
-        return ri.asset_class == *shock.asset_class;
+    return exposures;
+}
+
+/// Shocks are linear in exposure, so they apply directly to the base-ccy value.
+[[nodiscard]] auto stress_book(const Scenario& scenario, const vector<StressExposure>& exposures,
+                               double nav, Currency base) -> StressResult {
+    StressResult result;
+    result.scenario_name = scenario.name;
+    result.impacts.reserve(exposures.size());
+
+    for (const auto& e : exposures) {
+        double pnl = 0.0;
+        for (const auto& shock : scenario.shocks) {
+            if (!shock_matches(shock, e, base)) {
+                continue;
+            }
+            switch (shock.type) {
+            case ShockType::PricePct:
+            case ShockType::FXPct:
+                pnl += e.base_value * shock.value;
+                break;
+            case ShockType::RateBp:
+                pnl += -e.duration * (shock.value / 10000.0) * e.base_value;
+                break;
+            }
+        }
+        result.impacts.push_back(PositionImpact{.symbol = *e.symbol,
+                                                .base_value = e.base_value,
+                                                .shocked_value = e.base_value + pnl,
+                                                .pnl = pnl});
+        result.total_pnl += pnl;
     }
-    return true; // unfiltered PricePct/RateBp: all positions
+
+    result.pnl_pct_of_nav = nav > 0.0 ? result.total_pnl / nav : 0.0;
+    return result;
 }
 
 [[nodiscard]] auto price_shock(double value, AssetClass ac) -> Shock {
@@ -149,53 +218,8 @@ export namespace finkit::risk {
                                   const map<string, InstrumentRiskInfo>& info,
                                   const IFXRateProvider& fx, double nav,
                                   Currency base = Currency::USD) -> StressResult {
-    StressResult result;
-    result.scenario_name = scenario.name;
-
-    for (const auto& [symbol, pos] : positions) {
-        if (pos.is_flat()) {
-            continue;
-        }
-        InstrumentRiskInfo ri;
-        if (auto it = info.find(symbol); it != info.end()) {
-            ri = it->second;
-        } else {
-            ri.currency = pos.currency;
-        }
-
-        double e_local = pos.quantity * pos.market_price; // signed local-ccy exposure
-        double base_value = fx.convert(e_local, ri.currency, base);
-        double pnl = 0.0;
-
-        for (const auto& shock : scenario.shocks) {
-            if (!detail::shock_matches(shock, symbol, ri, base)) {
-                continue;
-            }
-            switch (shock.type) {
-            case ShockType::PricePct:
-                pnl += fx.convert(e_local * shock.value, ri.currency, base);
-                break;
-            case ShockType::RateBp:
-                pnl += fx.convert(-ri.duration * (shock.value / 10000.0) * e_local, ri.currency,
-                                  base);
-                break;
-            case ShockType::FXPct:
-                pnl += base_value * shock.value;
-                break;
-            }
-        }
-
-        PositionImpact impact;
-        impact.symbol = symbol;
-        impact.base_value = base_value;
-        impact.shocked_value = base_value + pnl;
-        impact.pnl = pnl;
-        result.impacts.push_back(std::move(impact));
-        result.total_pnl += pnl;
-    }
-
-    result.pnl_pct_of_nav = nav > 0.0 ? result.total_pnl / nav : 0.0;
-    return result;
+    return detail::stress_book(scenario, detail::stress_exposures(positions, info, fx, base), nav,
+                               base);
 }
 
 /// Apply each scenario in turn; results in input order.
@@ -204,10 +228,11 @@ export namespace finkit::risk {
                                  const map<string, InstrumentRiskInfo>& info,
                                  const IFXRateProvider& fx, double nav,
                                  Currency base = Currency::USD) -> vector<StressResult> {
+    const auto exposures = detail::stress_exposures(positions, info, fx, base);
     vector<StressResult> results;
     results.reserve(scenarios.size());
     for (const auto& scenario : scenarios) {
-        results.push_back(apply_scenario(scenario, positions, info, fx, nav, base));
+        results.push_back(detail::stress_book(scenario, exposures, nav, base));
     }
     return results;
 }
