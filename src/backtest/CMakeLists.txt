@@ -12,7 +12,7 @@ target_sources(
 
 target_link_libraries(
   finkit_backtest PUBLIC finkit::types finkit::trading finkit::risk
-                         finkit::stats QuantLib::QuantLib Eigen3::Eigen)
+                         finkit::stats QuantLib::QuantLib)
 
 # libuuid is a separate library on Linux; on macOS uuid_* live in libSystem.
 if(NOT APPLE)

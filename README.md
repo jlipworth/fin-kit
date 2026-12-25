@@ -19,12 +19,17 @@ Before you build fin-kit, read the setup guide and complete the QuantLib step:
 
 ## Features
 
-- **Core**: Time series containers, date/time handling, numerical utilities
-- **Data**: Market data ingestion, storage, and normalization
+- **Data**: TimescaleDB-backed storage for market data and results, TOML/env configuration
 - **Portfolio**: Strict import of versioned external holdings snapshots
-- **Analysis**: Technical indicators, statistical analysis, signal generation
+- **Curves**: SOFR/OIS bootstrapping, Fed meeting probabilities, rate utilities
+- **Basis**: Bond futures basis and covered interest parity (CIP) basis
+- **Valuation**: Bond and OIS swap valuation on QuantLib
+- **Stats**: Rolling statistics, covariance, signal analysis, return metrics
+- **Trading and risk**: Order execution models, limits, VaR, stress testing
 - **Backtest**: Event-driven backtesting engine with realistic execution modeling
-- **Viz**: Terminal-based visualization and reporting
+
+Terminal visualization (`viz`) is planned; the module is currently a placeholder.
+See [docs/STATUS.md](docs/STATUS.md) for what is implemented and what is stubbed.
 
 ## Requirements
 
@@ -49,6 +54,17 @@ cmake --build build/build/Release
 ctest --test-dir build/build/Release --output-on-failure
 ```
 
+Optional CMake settings:
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `FINKIT_NATIVE_ARCH` | `OFF` | Tune for the build machine's CPU (`-march=native`); binaries are not portable |
+| `FINKIT_LTO` | `OFF` | ThinLTO for Release builds (Clang only) |
+| `BUILD_TESTING` | `ON` | Fetch GoogleTest and build `tests/` |
+
+`scripts/build-quantlib.sh` accepts matching `QL_NATIVE_ARCH=ON` and
+`QL_ENABLE_SESSIONS=ON` environment variables; see the comments in the script.
+
 ## Local Services
 
 Redis, Docker Desktop / WSL integration, and TimescaleDB guidance live in
@@ -65,12 +81,20 @@ In short:
 ```
 fin-kit/
 ├── src/
-│   ├── core/       # Foundation: time series, datetime, numerics
-│   ├── data/       # Data ingestion and storage
+│   ├── core/       # Path expansion and logging
+│   ├── types/      # Shared financial types
+│   ├── data/       # Configuration and TimescaleDB storage
 │   ├── portfolio/  # Versioned external holdings snapshot boundary
-│   ├── analysis/   # Indicators and statistics
+│   ├── bootstrap/  # Curve bootstrapping, Fed meeting probabilities
+│   ├── basis/      # Bond futures and CIP basis
+│   ├── stats/      # Rolling stats, covariance, signals, returns
+│   ├── valuation/  # Bond and OIS swap valuation
+│   ├── curves/     # Rate accessors and CIP utilities
+│   ├── analysis/   # Bond basket analysis and bond analytics
+│   ├── trading/    # Orders, fills, execution engine
+│   ├── risk/       # Limits, monitoring, VaR, stress tests
 │   ├── backtest/   # Backtesting engine
-│   └── viz/        # Visualization
+│   └── viz/        # Visualization (placeholder)
 ├── apps/           # Example applications
 ├── services/       # Long-running services (finkit-stream Redis consumer)
 ├── adapters/       # Market data publishers (mock, LSEG) → Redis Streams

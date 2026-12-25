@@ -1,8 +1,0 @@
-add_subdirectory(core)
-add_subdirectory(data)
-add_subdirectory(types)
-add_subdirectory(portfolio)
-add_subdirectory(curves)
-add_subdirectory(analysis)
-add_subdirectory(backtest)
-add_subdirectory(viz)

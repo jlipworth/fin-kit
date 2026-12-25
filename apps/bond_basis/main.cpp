@@ -3,7 +3,7 @@
 import finkit.analysis;
 import finkit.data;
 
-int main(int argc, char* argv[]) {
+int main() {
     std::cout << "fin-kit bond basis analyzer\n";
     return 0;
 }
