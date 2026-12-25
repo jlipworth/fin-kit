@@ -7,7 +7,7 @@
 /// Conventions, shared by all functions:
 /// - Statistics that cannot be computed (fewer than 2 observations, zero risk in a
 ///   denominator, periods_per_year not a finite positive number) are 0.
-/// - NaN in the returns propagates to every statistic.
+/// - NaN in the returns propagates to every statistic (given at least 2 observations).
 
 module;
 
@@ -136,7 +136,8 @@ auto sortino_ratio(span<const double> returns, double target_return = 0.0,
 
 /// Calculate maximum drawdown from returns
 /// @param returns Period returns
-/// @return Maximum drawdown as positive decimal (e.g., 0.20 = 20%)
+/// @return Maximum drawdown as positive decimal (e.g., 0.20 = 20%); NaN if wealth is ever
+///         non-finite, as no drawdown can be measured from there
 auto max_drawdown(span<const double> returns) -> double {
     if (returns.empty()) {
         return 0.0;
@@ -148,8 +149,8 @@ auto max_drawdown(span<const double> returns) -> double {
 
     for (const double ret : returns) {
         current *= (1.0 + ret);
-        if (std::isnan(current)) {
-            return current;
+        if (!std::isfinite(current)) {
+            return detail::QUIET_NAN;
         }
         peak = std::max(peak, current);
         double dd = (peak - current) / peak;
@@ -213,7 +214,10 @@ auto calculate_return_metrics(span<const double> returns, double risk_free_rate 
     result.max_drawdown = max_drawdown(returns);
 
     // Distribution shape (stays 0 when undefined, NaN when the data is)
-    if (!(period_std < detail::MIN_RISK)) {
+    if (!std::isfinite(period_std)) {
+        result.skewness = detail::QUIET_NAN;
+        result.kurtosis = detail::QUIET_NAN;
+    } else if (period_std >= detail::MIN_RISK) {
         if (n >= 3) {
             result.skewness = detail::sample_skewness(n, moments.m2, moments.m3);
         }

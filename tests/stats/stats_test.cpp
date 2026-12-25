@@ -100,6 +100,18 @@ void expect_close(double actual, double expected, double rel, size_t index) {
     EXPECT_NEAR(actual, expected, rel * std::max(std::abs(expected), 1e-300)) << "index " << index;
 }
 
+/// Groups of `window` closely spaced values, each group far from the previous one
+auto staircase(size_t n, size_t window) -> Series {
+    Series x(n);
+    for (size_t i = 0; i < n; ++i) {
+        x[i] = 2.2 * static_cast<double>(i / window) + 0.1 * static_cast<double>(i % window);
+    }
+    return x;
+}
+
+/// Finite values whose deviations and sums overflow, followed by ordinary ones
+const Series OVERFLOWING{1e308, 1e308, -1e308, 1, 2, 3, 4};
+
 auto make_covariance(vector<Series> matrix) -> CovarianceMatrix {
     CovarianceMatrix cov;
     cov.matrix = std::move(matrix);
@@ -380,6 +392,147 @@ TEST(EwmaStd, NoCatastrophicCancellationAtHighOffset) {
     expect_series(ewma_std(Series{1e8 + 1, 1e8 + 2, 1e8 + 1, 1e8 + 2}, 5.0), expected, 1e-7);
 }
 
+TEST(RollingStatsTest, HigherMomentsDoNotDriftOnStaircasesAndRamps) {
+    constexpr size_t N = 5000;
+    Series ramp(N);
+    for (size_t i = 0; i < N; ++i) {
+        ramp[i] = 0.37 * static_cast<double>(i);
+    }
+    // Both sides of the switch from direct to incremental higher moments
+    for (const size_t window : {4U, 5U, 8U, 16U, 17U, 24U, 64U}) {
+        for (const Series& x : {staircase(N, window), ramp}) {
+            const auto stats = rolling_stats(x, window);
+            const auto n = static_cast<double>(window);
+            // Excess kurtosis of any sample is at least that of a two-point distribution
+            const double bound =
+                ((n + 1.0) * -2.0 + 6.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0)) - 1e-9;
+            for (size_t i = window - 1; i < N; ++i) {
+                const auto ref = batch_stats(window_ending_at(x, i, window));
+                ASSERT_NEAR(stats.skewness[i], ref.skewness, 1e-7) << window << " @ " << i;
+                ASSERT_NEAR(stats.kurtosis[i], ref.kurtosis, 1e-7) << window << " @ " << i;
+                ASSERT_GE(stats.kurtosis[i], bound) << window << " @ " << i;
+            }
+        }
+    }
+    // Four equally spaced values
+    EXPECT_NEAR(rolling_stats(staircase(N, 4), 4).kurtosis.back(), -1.2, 1e-8);
+}
+
+TEST(RollingNonFinite, RecoversFromOverflowOfFiniteValues) {
+    for (const size_t window : {2U, 3U}) {
+        const auto stats = rolling_stats(OVERFLOWING, window);
+        const auto std_only = rolling_std(OVERFLOWING, window);
+        const auto sum = rolling_sum(OVERFLOWING, window);
+        const auto mean = rolling_mean(OVERFLOWING, window);
+        RollingAccumulator acc(window);
+        for (size_t i = 0; i < OVERFLOWING.size(); ++i) {
+            acc.push(OVERFLOWING[i]);
+            if (i + 1 < window) {
+                continue;
+            }
+            if (i < 2 + window) {
+                if (i >= 2) { // Mixed signs: an overflowed variance is not zero variance
+                    EXPECT_FALSE(std::isfinite(std_only[i])) << window << " @ " << i;
+                    EXPECT_FALSE(std::isfinite(stats.variance[i])) << window << " @ " << i;
+                    EXPECT_FALSE(std::isfinite(acc.variance())) << window << " @ " << i;
+                }
+                continue;
+            }
+            const auto ref = batch_stats(window_ending_at(OVERFLOWING, i, window));
+            EXPECT_DOUBLE_EQ(std_only[i], std::sqrt(ref.variance)) << window << " @ " << i;
+            EXPECT_DOUBLE_EQ(stats.variance[i], ref.variance) << window << " @ " << i;
+            EXPECT_DOUBLE_EQ(stats.mean[i], ref.mean) << window << " @ " << i;
+            EXPECT_DOUBLE_EQ(acc.mean(), ref.mean) << window << " @ " << i;
+            EXPECT_DOUBLE_EQ(acc.variance(), ref.variance) << window << " @ " << i;
+            EXPECT_DOUBLE_EQ(sum[i], ref.sum) << window << " @ " << i;
+            EXPECT_DOUBLE_EQ(mean[i], ref.mean) << window << " @ " << i;
+        }
+    }
+    EXPECT_EQ(rolling_sum(OVERFLOWING, 2)[1], INF);
+}
+
+TEST(RollingSum, RecoversFromSpikesOfDifferentMagnitudes) {
+    // The second spike hides below the resolution of the first
+    Series x(10, 1.0);
+    x.insert(x.end(), {1e35, 1e18});
+    x.insert(x.end(), 20, 1.0);
+    constexpr size_t WINDOW = 10;
+    const auto sum = rolling_sum(x, WINDOW);
+    const auto mean = rolling_mean(x, WINDOW);
+    EXPECT_EQ(sum[9], 10.0);
+    EXPECT_DOUBLE_EQ(sum[20], 1e18);
+    for (size_t i = 11 + WINDOW; i < x.size(); ++i) {
+        EXPECT_EQ(sum[i], 10.0) << i;
+        EXPECT_DOUBLE_EQ(mean[i], 1.0) << i;
+    }
+}
+
+TEST(RollingSum, RecoversFromOpposingSpikes) {
+    // The spikes cancel in the sum of every window that contains both
+    Series x(10, 1.0);
+    x.insert(x.end(), {1e35, -1e35});
+    x.insert(x.end(), 20, 1.0);
+    constexpr size_t WINDOW = 10;
+    const auto sum = rolling_sum(x, WINDOW);
+    for (size_t i = 11 + WINDOW; i < x.size(); ++i) {
+        EXPECT_EQ(sum[i], 10.0) << i;
+    }
+}
+
+TEST(RollingMean, ConstantSeriesIsExact) {
+    // Multiplying by 1.0 / window instead of dividing would yield 1 - 1.1e-16 for 49
+    for (const size_t window : {3U, 10U, 49U, 98U}) {
+        const auto mean = rolling_mean(Series(200, 1.0), window);
+        for (size_t i = window - 1; i < mean.size(); ++i) {
+            ASSERT_EQ(mean[i], 1.0) << window << " @ " << i;
+        }
+    }
+}
+
+TEST(RollingSum, MatchesBatchAcrossBlocksAndGaps) {
+    // Several resync intervals, with sums crossing zero and scattered non-finite values
+    Series x = random_series(9000, 8);
+    for (const size_t i : {0U, 1500U, 1502U, 4000U, 8999U}) {
+        x[i] = NAN_VALUE;
+    }
+    x[6000] = INF;
+    for (const size_t window : {1U, 2U, 21U, 1500U}) {
+        const auto sum = rolling_sum(x, window);
+        const auto mean = rolling_mean(x, window);
+        for (size_t i = window - 1; i < x.size(); ++i) {
+            const double expected = batch_stats(window_ending_at(x, i, window)).sum;
+            if (std::isfinite(expected)) {
+                ASSERT_NEAR(sum[i], expected, 2e-12) << window << " @ " << i;
+                ASSERT_NEAR(mean[i], expected / static_cast<double>(window), 1e-12)
+                    << window << " @ " << i;
+            } else {
+                ASSERT_EQ(std::isnan(sum[i]), std::isnan(expected)) << window << " @ " << i;
+                ASSERT_EQ(std::isinf(sum[i]), std::isinf(expected)) << window << " @ " << i;
+            }
+        }
+    }
+}
+
+TEST(RollingPercentileRank, NonFiniteValuesInvalidateTheirWindows) {
+    for (const double bad : {NAN_VALUE, INF, -INF}) {
+        expect_series(rolling_percentile_rank(Series{1, 2, 3, bad, 3, 5, 4}, 3),
+                      {NAN_VALUE, NAN_VALUE, 100, NAN_VALUE, NAN_VALUE, NAN_VALUE, 50});
+    }
+}
+
+TEST(NegligibleVariance, OverflowingLevelIsNotMistakenForConstant) {
+    // Variances overflow, so the results are undefined rather than "no variation"
+    const Series x{1e200, 3e200, 2e200, 5e200};
+    EXPECT_TRUE(std::isnan(calculate_autocorrelation(x, 1)));
+    EXPECT_TRUE(std::isnan(correlation(x, x)));
+    EXPECT_TRUE(std::isnan(rolling_correlation(x, x, 3)[3]));
+    // Truly constant series stay constant at any level
+    const Series flat(4, 1e200);
+    EXPECT_EQ(calculate_autocorrelation(flat, 1), 0.0);
+    EXPECT_EQ(correlation(flat, flat), 0.0);
+    EXPECT_EQ(rolling_zscore(flat, 3)[3], 0.0);
+}
+
 // ============================================================================
 // Covariance
 // ============================================================================
@@ -512,6 +665,33 @@ TEST(EwmaCovariance, HalflifeValidationAndLimits) {
     }
 }
 
+TEST(EwmaCovariance, ObsoleteOutlierCostsNoPrecision) {
+    // The outlier's weight is 2^-199: its true contribution is far below 1e-30
+    vector<Series> returns{random_series(200, 16, 0.0, 0.01), random_series(200, 17, 0.0, 0.01)};
+    const vector<string> symbols{"A", "B"};
+    returns[0][0] = 0.0;
+    const auto expected = calculate_ewma_covariance(returns, symbols, 1.0);
+    returns[0][0] = 1e12;
+    const auto actual = calculate_ewma_covariance(returns, symbols, 1.0);
+    ASSERT_EQ(actual.size(), 2U);
+    for (size_t i = 0; i < 2; ++i) {
+        for (size_t j = 0; j < 2; ++j) {
+            EXPECT_NEAR(actual.get(i, j), expected.get(i, j), 1e-17);
+        }
+    }
+}
+
+TEST(EwmaCovariance, BiasCorrectionIsExactForShortHalflives) {
+    // With two observations the weights cancel: cov = (x1 - x0) * (y1 - y0) / 2
+    for (const double halflife : {0.03, 0.05, 0.5, 10.0}) {
+        const auto cov = calculate_ewma_covariance({{1, 2}, {5, 2}}, {"A", "B"}, halflife);
+        ASSERT_EQ(cov.size(), 2U) << halflife;
+        EXPECT_NEAR(cov.get(0, 0), 0.5, 1e-14) << halflife;
+        EXPECT_NEAR(cov.get(0, 1), -1.5, 1e-14) << halflife;
+        EXPECT_NEAR(cov.get(1, 1), 4.5, 1e-13) << halflife;
+    }
+}
+
 TEST(CorrelationMatrixTest, ClampsGuardsAndValidates) {
     // Off-diagonal slightly above the Cauchy-Schwarz bound
     const auto clamped =
@@ -531,6 +711,24 @@ TEST(CorrelationMatrixTest, ClampsGuardsAndValidates) {
     EXPECT_EQ(to_correlation_matrix(make_covariance({{1.0, 0.5}, {0.5}})).size(), 0U);
     EXPECT_EQ(to_correlation_matrix(make_covariance({{1.0, 0.5}})).size(), 0U);
     EXPECT_EQ(to_correlation_matrix(CovarianceMatrix{}).size(), 0U);
+}
+
+TEST(CorrelationMatrixTest, NonFinitePropagatesPastZeroVariance) {
+    const auto corr = to_correlation_matrix(calculate_covariance_matrix(
+        {{0.1, 0.1, 0.1}, {1, NAN_VALUE, 2}, {1, 3, 2}}, {"CONSTANT", "NAN", "GOOD"}));
+    ASSERT_EQ(corr.size(), 3U);
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(std::isnan(corr.get(1, i))) << i;
+        EXPECT_TRUE(std::isnan(corr.get(i, 1))) << i;
+    }
+    EXPECT_EQ(corr.get(0, 0), 1.0);
+    EXPECT_EQ(corr.get(0, 2), 0.0);
+    EXPECT_EQ(corr.get(2, 2), 1.0);
+
+    const auto infinite = to_correlation_matrix(make_covariance({{INF, 0.5}, {0.5, 1.0}}));
+    EXPECT_TRUE(std::isnan(infinite.get(0, 0)));
+    EXPECT_TRUE(std::isnan(infinite.get(0, 1)));
+    EXPECT_EQ(infinite.get(1, 1), 1.0);
 }
 
 TEST(ShrinkCovariance, InterpolatesAndValidates) {
@@ -623,6 +821,23 @@ TEST(RollingPair, RecoversFromNonFiniteAndSpikes) {
     }
 }
 
+TEST(RollingPair, RecoversFromOverflowOfFiniteValues) {
+    const Series y{3, 1, 2, 5, 4, 7, 9};
+    constexpr size_t WINDOW = 3;
+    const auto corr = rolling_correlation(OVERFLOWING, y, WINDOW);
+    const auto beta = rolling_beta(y, OVERFLOWING, WINDOW);
+    for (size_t i = WINDOW - 1; i < y.size(); ++i) {
+        if (i < 2 + WINDOW) {
+            EXPECT_TRUE(std::isnan(corr[i])) << i; // Not 0: the series do vary
+            continue;
+        }
+        const auto wx = window_ending_at(OVERFLOWING, i, WINDOW);
+        const auto wy = window_ending_at(y, i, WINDOW);
+        EXPECT_NEAR(corr[i], correlation(wx, wy), 1e-14) << i;
+        EXPECT_NEAR(beta[i], covariance(wx, wy) / covariance(wx, wx), 1e-14) << i;
+    }
+}
+
 TEST(RollingPair, GuardsAndConstants) {
     const Series x{1, 2, 3};
     expect_all_nan(rolling_correlation(x, x, 0), 3);
@@ -700,6 +915,26 @@ TEST(AnalyzeSignal, InformationRatioIsSignedTStatistic) {
         std::isnan(analyze_signal(signal, Series{1, NAN_VALUE, 3, 4, 5}).information_ratio));
 }
 
+TEST(AnalyzeSignal, NanPropagates) {
+    const Series good{1, -2, 3, -4};
+    const Series bad{1, NAN_VALUE, 3, -4};
+    const auto bad_signal = analyze_signal(bad, good);
+    EXPECT_TRUE(std::isnan(bad_signal.hit_rate));
+    EXPECT_TRUE(std::isnan(bad_signal.avg_signal_strength));
+    EXPECT_TRUE(std::isnan(bad_signal.information_coef));
+    EXPECT_TRUE(std::isnan(bad_signal.signal_autocorr));
+
+    // Statistics of the signal alone are unaffected by the returns
+    const auto bad_return = analyze_signal(good, bad);
+    EXPECT_TRUE(std::isnan(bad_return.hit_rate));
+    EXPECT_EQ(bad_return.avg_signal_strength, 2.5);
+    EXPECT_TRUE(std::isfinite(bad_return.signal_autocorr));
+    EXPECT_EQ(bad_return.observations, 4U);
+
+    // Without any prediction there would otherwise be nothing to propagate
+    EXPECT_TRUE(std::isnan(analyze_signal(Series{NAN_VALUE, 0}, Series{1, 1}).hit_rate));
+}
+
 TEST(RollingIc, MatchesBatchAndGuardsWindow) {
     Series signals = random_series(200, 32);
     for (double& v : signals) {
@@ -773,6 +1008,16 @@ TEST(Pacf, KnownValuesAndLagsBeyondData) {
     }
     expect_series(calculate_pacf(x, 2), {pacf[0], pacf[1], pacf[2]});
     expect_all_nan(calculate_pacf(Series{}, 2), 3);
+}
+
+TEST(Pacf, NonFiniteDataAndOversizedLag) {
+    for (const double bad : {NAN_VALUE, INF}) {
+        expect_all_nan(calculate_pacf(Series{1, bad, 3, 2, 5}, 6), 7);
+        expect_all_nan(calculate_pacf(Series{bad}, 1), 2);
+    }
+    expect_series(calculate_pacf(Series(5, 0.1), 2), {1, 0, 0});
+    // max_lag + 1 values cannot be represented
+    EXPECT_TRUE(calculate_pacf(Series{1, 3, 2}, std::numeric_limits<size_t>::max()).empty());
 }
 
 TEST(Pacf, Ar1CutsOffAfterFirstLag) {
@@ -956,6 +1201,22 @@ TEST(ReturnMetricsTest, NanPropagatesToEveryStatistic) {
         EXPECT_TRUE(std::isnan(value)) << value;
     }
     EXPECT_EQ(m.observations, 5U);
+}
+
+TEST(ReturnMetricsTest, NanPropagatesToShapeOfShortSeries) {
+    for (const Series& returns : {Series{0.01, NAN_VALUE}, Series{NAN_VALUE, 0.01, 0.02}}) {
+        const auto m = calculate_return_metrics(returns);
+        EXPECT_TRUE(std::isnan(m.skewness)) << returns.size();
+        EXPECT_TRUE(std::isnan(m.kurtosis)) << returns.size();
+    }
+}
+
+TEST(MaxDrawdown, UndefinedForNonFiniteWealth) {
+    EXPECT_TRUE(std::isnan(max_drawdown(Series{0.1, INF, 0.1})));
+    EXPECT_TRUE(std::isnan(max_drawdown(Series{0.1, -INF})));
+    EXPECT_TRUE(std::isnan(max_drawdown(Series{1e200, 1e200, -0.5}))); // Overflows
+    EXPECT_TRUE(std::isnan(calmar_ratio(Series{0.1, INF, 0.1})));
+    EXPECT_NEAR(max_drawdown(Series{0.1, -0.2, 0.1}), 0.2, 1e-15);
 }
 
 TEST(ReturnMetricsTest, DegenerateSeriesAreZero) {

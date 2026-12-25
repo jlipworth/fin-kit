@@ -34,8 +34,8 @@ constexpr double QUIET_NAN = std::numeric_limits<double>::quiet_NaN();
 /// Minimum number of incremental updates between exact recomputations.
 constexpr size_t RESYNC_INTERVAL = 1024;
 
-/// Recompute exactly once a sum of squares falls below this fraction of its peak
-/// since the last resync: beyond that, cancellation has consumed too many digits.
+/// Recompute exactly once the magnitude of a running sum falls below this fraction of
+/// its peak since the last resync: beyond that, cancellation has consumed too many digits.
 constexpr double CANCELLATION_RATIO = 1e-4;
 
 /// Resync period keeping the amortized cost O(1) even for windows > RESYNC_INTERVAL.
@@ -43,12 +43,27 @@ constexpr auto resync_interval(size_t window) -> size_t {
     return std::max(RESYNC_INTERVAL, window);
 }
 
+/// Up to this window size, third and fourth moments are always computed directly: that
+/// is about as cheap as updating them, and rounding errors of the updates grow fastest
+/// (relative to the moments) in small windows.
+constexpr size_t MAX_DIRECT_WINDOW = 16;
+
+/// Resync once mean_offset^2 exceeds this multiple of the variance: deviations from the
+/// mean are then small differences of large offsets from an outdated anchor.
+constexpr double MAX_ANCHOR_DRIFT = 1e6;
+
 /// True when a variance is indistinguishable from rounding noise at the given level.
 /// Scale-aware, so genuinely low-volatility series are not mistaken for constants.
-/// NaN is never negligible.
+/// Non-finite variances and levels are undefined or overflowed, never negligible.
 inline auto is_negligible_variance(double variance, double level) -> bool {
+    constexpr double MIN_VARIANCE = 1e-30;
     const double noise = 4.0 * std::numeric_limits<double>::epsilon() * level;
-    return variance <= std::max(1e-30, noise * noise);
+    const double noise_variance = noise * noise;
+    if (!std::isfinite(noise_variance)) { // Overflows for |level| > 1.5e169
+        return std::isfinite(level) && variance <= MIN_VARIANCE;
+    }
+    // With a finite threshold, false for infinite and NaN variances
+    return variance <= std::max(MIN_VARIANCE, noise_variance);
 }
 
 /// Bias-adjusted (Fisher-Pearson) sample skewness from central moment sums.
@@ -171,6 +186,9 @@ public:
             stale_ = true;
             return;
         }
+        if constexpr (HIGHER) {
+            stale_ = stale_ || count_ <= MAX_DIRECT_WINDOW;
+        }
         if (stale_) {
             return; // Awaiting resync
         }
@@ -198,12 +216,19 @@ public:
         if (nonfinite_.any()) {
             return false;
         }
-        if (stale_ || updates_ >= resync_interval(count_) || !std::isfinite(m_.m2) ||
-            m_.m2 < CANCELLATION_RATIO * peak_m2_) {
+        // Errors of the higher moments compound quickly, so refresh those once per window
+        const size_t interval = HIGHER ? count_ : resync_interval(count_);
+        if (stale_ || updates_ >= interval || !std::isfinite(m_.mean_offset) ||
+            !std::isfinite(m_.m2) || m_.m2 < CANCELLATION_RATIO * peak_m2_) {
             return true;
         }
         if constexpr (HIGHER) {
-            return !std::isfinite(m_.m4) || m_.m4 < CANCELLATION_RATIO * peak_m4_;
+            const auto n = static_cast<double>(count_);
+            return !std::isfinite(m_.m3) || !std::isfinite(m_.m4) ||
+                   m_.m4 < CANCELLATION_RATIO * peak_m4_ ||
+                   m_.mean_offset * m_.mean_offset > MAX_ANCHOR_DRIFT * (m_.m2 / n) ||
+                   // Cauchy-Schwarz: m2^2 <= n * m4 for any actual data
+                   m_.m4 * n < m_.m2 * m_.m2 * (1.0 - 1e-6);
         }
         return false;
     }
@@ -282,10 +307,15 @@ private:
     }
 
     void finish_update() {
-        m_.m2 = std::max(0.0, m_.m2);
+        // Not std::max(0.0, x), which would turn NaN into 0 and hide it from needs_resync()
+        if (m_.m2 < 0.0) {
+            m_.m2 = 0.0;
+        }
         peak_m2_ = std::max(peak_m2_, m_.m2);
         if constexpr (HIGHER) {
-            m_.m4 = std::max(0.0, m_.m4);
+            if (m_.m4 < 0.0) {
+                m_.m4 = 0.0;
+            }
             peak_m4_ = std::max(peak_m4_, m_.m4);
         }
     }
@@ -383,7 +413,10 @@ public:
         sum_ = total;
     }
 
-    [[nodiscard]] auto value() const -> double { return sum_ + compensation_; }
+    /// The compensation is meaningless (NaN) once the sum has overflowed
+    [[nodiscard]] auto value() const -> double {
+        return std::isfinite(sum_) ? sum_ + compensation_ : sum_;
+    }
 
 private:
     double sum_{0.0};
@@ -391,6 +424,12 @@ private:
 };
 
 /// Rolling sum divided by a constant (1 for sums, window for means)
+///
+/// Alternates between an exact (compensated) sum of one window and a block of plain
+/// O(1) updates. A block ends after resync_interval(window) updates, or as soon as a
+/// non-finite value or the departure of a much larger one makes the running sum
+/// unreliable. The latter is judged by the sum of absolute values: the sum itself may
+/// legitimately be near zero (e.g. +/-1 signals) without any loss of precision.
 inline auto scaled_rolling_sum(std::span<const double> data, size_t window,
                                double divisor) -> std::vector<double> {
     const size_t n = data.size();
@@ -399,39 +438,51 @@ inline auto scaled_rolling_sum(std::span<const double> data, size_t window,
     if (n < window || window == 0)
         return result;
 
-    CompensatedSum sum;
-    NonFiniteCounter nonfinite;
-    size_t updates = 0;
-    bool stale = true; // sum does not reflect the current window
+    size_t i = window - 1;
+    while (i < n) {
+        CompensatedSum exact;
+        double magnitude = 0.0; // Sum of absolute values
+        for (const double x : data.subspan(i + 1 - window, window)) {
+            exact.add(x);
+            magnitude += std::abs(x);
+        }
+        double sum = exact.value();
 
-    for (size_t i = 0; i < n; ++i) {
-        nonfinite.add(data[i]);
-        if (i >= window) {
-            nonfinite.remove(data[i - window]);
-        }
-        if (i + 1 < window) {
-            continue;
-        }
-        if (nonfinite.any()) {
-            result[i] = nonfinite.sum();
-            stale = true;
-            continue;
-        }
-
-        if (!stale) {
-            sum.add(data[i]);
-            sum.add(-data[i - window]);
-            ++updates;
-        }
-        if (stale || updates >= resync_interval(window) || !std::isfinite(sum.value())) {
-            sum = CompensatedSum{};
+        if (!std::isfinite(sum)) {
+            NonFiniteCounter nonfinite;
             for (const double x : data.subspan(i + 1 - window, window)) {
-                sum.add(x);
+                nonfinite.add(x);
             }
-            updates = 0;
-            stale = false;
+            if (nonfinite.any()) {
+                // Skip ahead to the next window without non-finite values
+                do {
+                    result[i] = nonfinite.sum();
+                    if (++i == n) {
+                        return result;
+                    }
+                    nonfinite.add(data[i]);
+                    nonfinite.remove(data[i - window]);
+                } while (nonfinite.any());
+                continue;
+            }
+            // Otherwise the sum of finite values overflowed
         }
-        result[i] = sum.value() / divisor;
+
+        result[i] = sum / divisor;
+        ++i;
+
+        double peak = magnitude;
+        const size_t block_end = std::min(n, i + resync_interval(window));
+        for (; i < block_end; ++i) {
+            sum += data[i] - data[i - window];
+            magnitude += std::abs(data[i]) - std::abs(data[i - window]);
+            peak = std::max(peak, magnitude);
+            if (!std::isfinite(sum) || !std::isfinite(magnitude) ||
+                magnitude < CANCELLATION_RATIO * peak) {
+                break; // Recompute this window exactly
+            }
+            result[i] = sum / divisor;
+        }
     }
 
     return result;
@@ -612,25 +663,28 @@ auto rolling_zscore(span<const double> data, size_t window) -> vector<double> {
     return result;
 }
 
-/// Calculate rolling percentile rank (0-100)
+/// Calculate rolling percentile rank (0-100); NaN for windows containing a non-finite value
 auto rolling_percentile_rank(span<const double> data, size_t window) -> vector<double> {
     const size_t n = data.size();
-    vector<double> result(n, std::numeric_limits<double>::quiet_NaN());
+    vector<double> result(n, detail::QUIET_NAN);
 
     // Need at least 2 observations for percentile rank (divides by window - 1)
     if (n < window || window <= 1)
         return result;
 
-    for (size_t i = window - 1; i < n; ++i) {
-        double current = data[i];
-        size_t count_below = 0;
-
-        for (size_t j = i + 1 - window; j < i; ++j) {
-            if (data[j] < current) {
-                ++count_below;
-            }
+    size_t first_valid = window - 1; // First index whose window is complete and finite
+    for (size_t i = 0; i < n; ++i) {
+        const double current = data[i];
+        if (!std::isfinite(current)) {
+            first_valid = std::max(first_valid, i + window);
+        }
+        if (i < first_valid) {
+            continue;
         }
 
+        const auto previous = data.subspan(i + 1 - window, window - 1);
+        const auto count_below =
+            std::ranges::count_if(previous, [current](double x) { return x < current; });
         result[i] = 100.0 * static_cast<double>(count_below) / static_cast<double>(window - 1);
     }
 
