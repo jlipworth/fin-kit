@@ -1,15 +1,24 @@
 module;
 
+#include <algorithm>
+#include <cctype>
+#include <concepts>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <pqxx/pqxx>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <toml++/toml.hpp>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 export module finkit.data;
@@ -81,9 +90,14 @@ auto load_database_config_from_env() -> optional<DatabaseConfig> {
     return cfg;
 }
 
-// Quote a value for a libpq connection string (single-quote + escape)
+// Quote a value for a libpq connection string (single-quote + escape).
+// Empty values must be quoted too: libpq skips whitespace after '=', so a bare
+// "user= password=x" parses as user "password=x".
 auto pq_quote(const string& val) -> string {
-    if (val.find_first_of(" '\\") == string::npos)
+    auto needs_quoting = [](unsigned char c) {
+        return std::isspace(c) || c == '\'' || c == '\\';
+    };
+    if (!val.empty() && std::ranges::none_of(val, needs_quoting))
         return val;
     string out = "'";
     for (char c : val) {
@@ -178,6 +192,293 @@ auto load_config() -> Config {
 }
 
 // ============================================================================
+// Schema
+// ============================================================================
+
+// NOTE: market_ohlcv is NOT created here — use Python repo's timeseries_ohlcv
+// table directly (it is source of truth).
+inline constexpr string_view INPUT_SCHEMA_SQL = R"sql(
+    CREATE TABLE IF NOT EXISTS rates_sofr_fixings (
+        fixing_date DATE PRIMARY KEY,
+        rate DOUBLE PRECISION NOT NULL,
+        source VARCHAR
+    );
+
+    CREATE TABLE IF NOT EXISTS rates_sofr_futures (
+        contract_code VARCHAR PRIMARY KEY,
+        futures_type VARCHAR NOT NULL,
+        price DOUBLE PRECISION,
+        implied_rate DOUBLE PRECISION,
+        reference_start DATE,
+        reference_end DATE,
+        last_trade_date DATE,
+        convexity_adj DOUBLE PRECISION,
+        as_of TIMESTAMPTZ
+    );
+
+    CREATE TABLE IF NOT EXISTS rates_ois_quotes (
+        currency VARCHAR NOT NULL,
+        tenor VARCHAR NOT NULL,
+        rate DOUBLE PRECISION NOT NULL,
+        effective_date DATE,
+        maturity_date DATE,
+        as_of TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (currency, tenor, as_of)
+    );
+
+    CREATE TABLE IF NOT EXISTS rates_repo (
+        as_of DATE NOT NULL,
+        gc_rate DOUBLE PRECISION NOT NULL,
+        term_days INTEGER DEFAULT 1,
+        collateral_type VARCHAR DEFAULT 'Treasury',
+        source VARCHAR,
+        PRIMARY KEY (as_of, term_days, collateral_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS bonds_reference (
+        cusip VARCHAR(9) PRIMARY KEY,
+        isin VARCHAR(12),
+        coupon DOUBLE PRECISION NOT NULL,
+        maturity DATE NOT NULL,
+        issue_date DATE,
+        first_coupon_date DATE,
+        security_type VARCHAR DEFAULT 'Note'
+    );
+
+    CREATE TABLE IF NOT EXISTS bonds_prices (
+        cusip VARCHAR(9) NOT NULL,
+        as_of TIMESTAMPTZ NOT NULL,
+        clean_price DOUBLE PRECISION NOT NULL,
+        accrued_interest DOUBLE PRECISION,
+        yield_to_maturity DOUBLE PRECISION,
+        modified_duration DOUBLE PRECISION,
+        source VARCHAR,
+        PRIMARY KEY (cusip, as_of)
+    );
+
+    CREATE TABLE IF NOT EXISTS futures_treasury (
+        contract_code VARCHAR PRIMARY KEY,
+        product VARCHAR NOT NULL,
+        price DOUBLE PRECISION,
+        first_delivery DATE,
+        last_delivery DATE,
+        last_trade DATE,
+        notional DOUBLE PRECISION,
+        as_of TIMESTAMPTZ
+    );
+
+    CREATE TABLE IF NOT EXISTS fx_spot (
+        base_ccy VARCHAR(3) NOT NULL,
+        quote_ccy VARCHAR(3) NOT NULL,
+        as_of TIMESTAMPTZ NOT NULL,
+        mid DOUBLE PRECISION NOT NULL,
+        bid DOUBLE PRECISION,
+        ask DOUBLE PRECISION,
+        spot_date DATE,
+        PRIMARY KEY (base_ccy, quote_ccy, as_of)
+    );
+
+    CREATE TABLE IF NOT EXISTS fx_forwards (
+        base_ccy VARCHAR(3) NOT NULL,
+        quote_ccy VARCHAR(3) NOT NULL,
+        tenor VARCHAR NOT NULL,
+        as_of TIMESTAMPTZ NOT NULL,
+        forward_points_mid DOUBLE PRECISION,
+        forward_points_bid DOUBLE PRECISION,
+        forward_points_ask DOUBLE PRECISION,
+        outright_mid DOUBLE PRECISION,
+        value_date DATE,
+        spot_reference DOUBLE PRECISION,
+        PRIMARY KEY (base_ccy, quote_ccy, tenor, as_of)
+    );
+
+    CREATE TABLE IF NOT EXISTS reference_fomc_meetings (
+        meeting_date DATE PRIMARY KEY,
+        has_press_conference BOOLEAN DEFAULT true,
+        announcement_time TIME DEFAULT '14:00:00',
+        decision_rate DOUBLE PRECISION,
+        implied_move DOUBLE PRECISION
+    );
+
+    CREATE TABLE IF NOT EXISTS reference_holidays (
+        calendar VARCHAR NOT NULL,
+        holiday_date DATE NOT NULL,
+        holiday_name VARCHAR,
+        PRIMARY KEY (calendar, holiday_date)
+    );
+)sql";
+
+inline constexpr string_view OUTPUT_SCHEMA_SQL = R"sql(
+    CREATE TABLE IF NOT EXISTS runs (
+        run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        created_at TIMESTAMPTZ DEFAULT now(),
+        name VARCHAR,
+        description TEXT,
+        git_commit VARCHAR(40),
+        config JSONB,
+        status VARCHAR DEFAULT 'running',
+        parent_run_id UUID,
+        tags JSONB
+    );
+
+    CREATE TABLE IF NOT EXISTS trades (
+        run_id UUID NOT NULL,
+        trade_id BIGINT NOT NULL,
+        timestamp TIMESTAMPTZ NOT NULL,
+        symbol VARCHAR NOT NULL,
+        side VARCHAR NOT NULL,
+        quantity DOUBLE PRECISION NOT NULL,
+        price DOUBLE PRECISION NOT NULL,
+        commission DOUBLE PRECISION DEFAULT 0,
+        signal_name VARCHAR,
+        strategy_id VARCHAR,
+        metadata JSONB,
+        PRIMARY KEY (run_id, trade_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS equity (
+        run_id UUID NOT NULL,
+        timestamp TIMESTAMPTZ NOT NULL,
+        nav DOUBLE PRECISION NOT NULL,
+        cash DOUBLE PRECISION,
+        positions_value DOUBLE PRECISION,
+        drawdown DOUBLE PRECISION,
+        high_water_mark DOUBLE PRECISION,
+        PRIMARY KEY (run_id, timestamp)
+    );
+
+    CREATE TABLE IF NOT EXISTS orders (
+        run_id UUID NOT NULL,
+        order_id BIGINT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL,
+        symbol VARCHAR NOT NULL,
+        side VARCHAR NOT NULL,
+        order_type VARCHAR NOT NULL,
+        quantity DOUBLE PRECISION NOT NULL,
+        limit_price DOUBLE PRECISION,
+        stop_price DOUBLE PRECISION,
+        status VARCHAR NOT NULL,
+        filled_qty DOUBLE PRECISION DEFAULT 0,
+        avg_fill_price DOUBLE PRECISION,
+        rejection_reason VARCHAR,
+        strategy_id VARCHAR,
+        time_in_force VARCHAR DEFAULT 'Day',
+        metadata JSONB,
+        PRIMARY KEY (run_id, order_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS positions (
+        run_id UUID NOT NULL,
+        timestamp TIMESTAMPTZ NOT NULL,
+        symbol VARCHAR NOT NULL,
+        quantity DOUBLE PRECISION NOT NULL,
+        avg_cost DOUBLE PRECISION,
+        market_price DOUBLE PRECISION,
+        unrealized_pnl DOUBLE PRECISION,
+        realized_pnl DOUBLE PRECISION,
+        currency VARCHAR(3) DEFAULT 'USD',
+        PRIMARY KEY (run_id, timestamp, symbol)
+    );
+
+    CREATE TABLE IF NOT EXISTS risk_events (
+        run_id UUID NOT NULL,
+        timestamp TIMESTAMPTZ NOT NULL,
+        event_type VARCHAR NOT NULL,
+        limit_name VARCHAR NOT NULL,
+        symbol VARCHAR NOT NULL DEFAULT '', -- '' for portfolio-level events
+        current_value DOUBLE PRECISION,
+        limit_value DOUBLE PRECISION,
+        breach_amount DOUBLE PRECISION,
+        severity VARCHAR,
+        action_taken VARCHAR,
+        metadata JSONB,
+        PRIMARY KEY (run_id, timestamp, limit_name, event_type, symbol)
+    );
+
+    CREATE TABLE IF NOT EXISTS signals (
+        run_id UUID NOT NULL,
+        timestamp TIMESTAMPTZ NOT NULL,
+        signal_name VARCHAR NOT NULL,
+        symbol VARCHAR NOT NULL,
+        direction VARCHAR,
+        strength DOUBLE PRECISION,
+        confidence DOUBLE PRECISION,
+        features JSONB,
+        metadata JSONB,
+        PRIMARY KEY (run_id, timestamp, signal_name, symbol)
+    );
+
+    CREATE TABLE IF NOT EXISTS calculated_curves (
+        run_id UUID NOT NULL,
+        as_of TIMESTAMPTZ NOT NULL,
+        curve_type VARCHAR NOT NULL,
+        currency VARCHAR(3) NOT NULL,
+        pillar_dates JSONB,
+        zero_rates JSONB,
+        discount_factors JSONB,
+        forward_rates JSONB,
+        interpolation VARCHAR,
+        success BOOLEAN DEFAULT true,
+        error_message VARCHAR,
+        PRIMARY KEY (run_id, as_of, curve_type, currency)
+    );
+
+    CREATE TABLE IF NOT EXISTS calculated_basis (
+        run_id UUID NOT NULL,
+        as_of TIMESTAMPTZ NOT NULL,
+        basis_type VARCHAR NOT NULL,
+        instrument_id VARCHAR NOT NULL,
+        futures_code VARCHAR,
+        gross_basis DOUBLE PRECISION,
+        net_basis DOUBLE PRECISION,
+        gross_basis_32nds DOUBLE PRECISION,
+        net_basis_32nds DOUBLE PRECISION,
+        implied_repo DOUBLE PRECISION,
+        conversion_factor DOUBLE PRECISION,
+        carry DOUBLE PRECISION,
+        is_ctd BOOLEAN DEFAULT false,
+        ctd_rank INTEGER,
+        metadata JSONB,
+        PRIMARY KEY (run_id, as_of, basis_type, instrument_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS analytics_summary (
+        run_id UUID NOT NULL,
+        metric_name VARCHAR NOT NULL,
+        metric_value DOUBLE PRECISION NOT NULL,
+        as_of TIMESTAMPTZ NOT NULL,
+        category VARCHAR,
+        metadata JSONB,
+        PRIMARY KEY (run_id, metric_name, as_of)
+    );
+
+    -- Tables created before symbol joined the key keep the old one, where two
+    -- symbols breaching the same limit at the same time collide. Widen it.
+    DO $$
+    DECLARE
+        old_key TEXT;
+    BEGIN
+        SELECT conname INTO old_key
+        FROM pg_constraint c
+        WHERE c.conrelid = 'risk_events'::regclass AND c.contype = 'p'
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_attribute a
+              WHERE a.attrelid = c.conrelid AND a.attname = 'symbol'
+                AND a.attnum = ANY (c.conkey)
+          );
+        IF FOUND THEN
+            UPDATE risk_events SET symbol = '' WHERE symbol IS NULL;
+            EXECUTE format('ALTER TABLE risk_events DROP CONSTRAINT %I', old_key);
+            ALTER TABLE risk_events
+                ALTER COLUMN symbol SET DEFAULT '',
+                ALTER COLUMN symbol SET NOT NULL,
+                ADD PRIMARY KEY (run_id, timestamp, limit_name, event_type, symbol);
+        END IF;
+    END
+    $$;
+)sql";
+
+// ============================================================================
 // DataStore
 // ============================================================================
 
@@ -190,341 +491,70 @@ public:
 
     // Simple query — no parameters, no explicit transaction.
     // Use for DDL, simple SELECTs, and schema setup.
-    auto query(string_view sql) -> pqxx::result {
+    auto query(pqxx::zview sql) -> pqxx::result {
         std::lock_guard lock{mutex_};
         pqxx::nontransaction ntx{conn_};
-        return ntx.exec(string{sql});
+        return ntx.exec(sql);
     }
 
     // Parameterized query with transaction. Use for all writes
     // and parameterized reads. Commits on success, aborts on exception.
-    template <typename... Args> auto execute(string_view sql, Args&&... args) -> pqxx::result {
-        std::lock_guard lock{mutex_};
-        pqxx::work txn{conn_};
-        auto result = txn.exec_params(string{sql}, std::forward<Args>(args)...);
-        txn.commit();
-        return result;
+    template <typename... Args> auto execute(pqxx::zview sql, Args&&... args) -> pqxx::result {
+        return with_transaction(
+            [&](pqxx::work& txn) { return txn.exec_params(sql, std::forward<Args>(args)...); });
     }
 
-    auto connection() -> pqxx::connection& { return conn_; }
+    // Run fn(pqxx::work&) in one transaction with exclusive use of the
+    // connection. Commits when fn returns, aborts if it throws.
+    // fn must not call back into this DataStore: the lock is not recursive.
+    template <std::invocable<pqxx::work&> Fn>
+    auto with_transaction(Fn&& fn) -> std::invoke_result_t<Fn, pqxx::work&> {
+        std::lock_guard lock{mutex_};
+        pqxx::work txn{conn_};
+        if constexpr (std::is_void_v<std::invoke_result_t<Fn, pqxx::work&>>) {
+            std::invoke(std::forward<Fn>(fn), txn);
+            txn.commit();
+        } else {
+            auto result = std::invoke(std::forward<Fn>(fn), txn);
+            txn.commit();
+            return result;
+        }
+    }
 
-    // Creates all tables via CREATE TABLE IF NOT EXISTS.
-    // Each DDL runs in its own implicit transaction. If the connection drops
-    // mid-setup, re-calling ensure_schema() is safe (all statements are idempotent).
+    // Bulk-load rows with COPY, in one transaction: either every row is written
+    // or none. Each row is a tuple with one value per column (std::optional for
+    // NULLs). Returns the number of rows written.
+    template <typename Rows>
+    auto bulk_insert(string_view table, std::initializer_list<string_view> columns,
+                     const Rows& rows) -> std::size_t {
+        return with_transaction([&](pqxx::work& txn) {
+            auto stream = pqxx::stream_to::table(txn, {table}, columns);
+            std::size_t count = 0;
+            for (const auto& row : rows) {
+                stream.write_row(row);
+                ++count;
+            }
+            stream.complete();
+            return count;
+        });
+    }
+
+    // Creates all tables via CREATE TABLE IF NOT EXISTS, in one round trip.
+    // PostgreSQL runs a multi-statement query as a single transaction, so a
+    // failure leaves the schema untouched; all statements are idempotent.
     void ensure_schema() {
-        ensure_input_schema();
-        ensure_output_schema();
+        // Concurrent CREATE TABLE IF NOT EXISTS can fail with a unique
+        // violation; the lock (released with the transaction) serializes them.
+        string sql = "SELECT pg_advisory_xact_lock(hashtext('finkit.ensure_schema'));";
+        sql += INPUT_SCHEMA_SQL;
+        sql += OUTPUT_SCHEMA_SQL;
+        query(sql);
         spdlog::debug("Schema initialized");
     }
 
 private:
     pqxx::connection conn_;
     std::mutex mutex_; // pqxx::connection is not thread-safe; serialize all access
-
-    void ensure_input_schema() {
-        // NOTE: market_ohlcv is NOT created here — use Python repo's
-        // timeseries_ohlcv table directly (it is source of truth).
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS rates_sofr_fixings (
-                fixing_date DATE PRIMARY KEY,
-                rate DOUBLE PRECISION NOT NULL,
-                source VARCHAR
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS rates_sofr_futures (
-                contract_code VARCHAR PRIMARY KEY,
-                futures_type VARCHAR NOT NULL,
-                price DOUBLE PRECISION,
-                implied_rate DOUBLE PRECISION,
-                reference_start DATE,
-                reference_end DATE,
-                last_trade_date DATE,
-                convexity_adj DOUBLE PRECISION,
-                as_of TIMESTAMPTZ
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS rates_ois_quotes (
-                currency VARCHAR NOT NULL,
-                tenor VARCHAR NOT NULL,
-                rate DOUBLE PRECISION NOT NULL,
-                effective_date DATE,
-                maturity_date DATE,
-                as_of TIMESTAMPTZ NOT NULL,
-                PRIMARY KEY (currency, tenor, as_of)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS rates_repo (
-                as_of DATE NOT NULL,
-                gc_rate DOUBLE PRECISION NOT NULL,
-                term_days INTEGER DEFAULT 1,
-                collateral_type VARCHAR DEFAULT 'Treasury',
-                source VARCHAR,
-                PRIMARY KEY (as_of, term_days, collateral_type)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS bonds_reference (
-                cusip VARCHAR(9) PRIMARY KEY,
-                isin VARCHAR(12),
-                coupon DOUBLE PRECISION NOT NULL,
-                maturity DATE NOT NULL,
-                issue_date DATE,
-                first_coupon_date DATE,
-                security_type VARCHAR DEFAULT 'Note'
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS bonds_prices (
-                cusip VARCHAR(9) NOT NULL,
-                as_of TIMESTAMPTZ NOT NULL,
-                clean_price DOUBLE PRECISION NOT NULL,
-                accrued_interest DOUBLE PRECISION,
-                yield_to_maturity DOUBLE PRECISION,
-                modified_duration DOUBLE PRECISION,
-                source VARCHAR,
-                PRIMARY KEY (cusip, as_of)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS futures_treasury (
-                contract_code VARCHAR PRIMARY KEY,
-                product VARCHAR NOT NULL,
-                price DOUBLE PRECISION,
-                first_delivery DATE,
-                last_delivery DATE,
-                last_trade DATE,
-                notional DOUBLE PRECISION,
-                as_of TIMESTAMPTZ
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS fx_spot (
-                base_ccy VARCHAR(3) NOT NULL,
-                quote_ccy VARCHAR(3) NOT NULL,
-                as_of TIMESTAMPTZ NOT NULL,
-                mid DOUBLE PRECISION NOT NULL,
-                bid DOUBLE PRECISION,
-                ask DOUBLE PRECISION,
-                spot_date DATE,
-                PRIMARY KEY (base_ccy, quote_ccy, as_of)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS fx_forwards (
-                base_ccy VARCHAR(3) NOT NULL,
-                quote_ccy VARCHAR(3) NOT NULL,
-                tenor VARCHAR NOT NULL,
-                as_of TIMESTAMPTZ NOT NULL,
-                forward_points_mid DOUBLE PRECISION,
-                forward_points_bid DOUBLE PRECISION,
-                forward_points_ask DOUBLE PRECISION,
-                outright_mid DOUBLE PRECISION,
-                value_date DATE,
-                spot_reference DOUBLE PRECISION,
-                PRIMARY KEY (base_ccy, quote_ccy, tenor, as_of)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS reference_fomc_meetings (
-                meeting_date DATE PRIMARY KEY,
-                has_press_conference BOOLEAN DEFAULT true,
-                announcement_time TIME DEFAULT '14:00:00',
-                decision_rate DOUBLE PRECISION,
-                implied_move DOUBLE PRECISION
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS reference_holidays (
-                calendar VARCHAR NOT NULL,
-                holiday_date DATE NOT NULL,
-                holiday_name VARCHAR,
-                PRIMARY KEY (calendar, holiday_date)
-            )
-        )");
-
-        spdlog::debug("Input schema initialized");
-    }
-
-    void ensure_output_schema() {
-        query(R"(
-            CREATE TABLE IF NOT EXISTS runs (
-                run_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-                created_at TIMESTAMPTZ DEFAULT now(),
-                name VARCHAR,
-                description TEXT,
-                git_commit VARCHAR(40),
-                config JSONB,
-                status VARCHAR DEFAULT 'running',
-                parent_run_id UUID,
-                tags JSONB
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS trades (
-                run_id UUID NOT NULL,
-                trade_id BIGINT NOT NULL,
-                timestamp TIMESTAMPTZ NOT NULL,
-                symbol VARCHAR NOT NULL,
-                side VARCHAR NOT NULL,
-                quantity DOUBLE PRECISION NOT NULL,
-                price DOUBLE PRECISION NOT NULL,
-                commission DOUBLE PRECISION DEFAULT 0,
-                signal_name VARCHAR,
-                strategy_id VARCHAR,
-                metadata JSONB,
-                PRIMARY KEY (run_id, trade_id)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS equity (
-                run_id UUID NOT NULL,
-                timestamp TIMESTAMPTZ NOT NULL,
-                nav DOUBLE PRECISION NOT NULL,
-                cash DOUBLE PRECISION,
-                positions_value DOUBLE PRECISION,
-                drawdown DOUBLE PRECISION,
-                high_water_mark DOUBLE PRECISION,
-                PRIMARY KEY (run_id, timestamp)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS orders (
-                run_id UUID NOT NULL,
-                order_id BIGINT NOT NULL,
-                created_at TIMESTAMPTZ NOT NULL,
-                symbol VARCHAR NOT NULL,
-                side VARCHAR NOT NULL,
-                order_type VARCHAR NOT NULL,
-                quantity DOUBLE PRECISION NOT NULL,
-                limit_price DOUBLE PRECISION,
-                stop_price DOUBLE PRECISION,
-                status VARCHAR NOT NULL,
-                filled_qty DOUBLE PRECISION DEFAULT 0,
-                avg_fill_price DOUBLE PRECISION,
-                rejection_reason VARCHAR,
-                strategy_id VARCHAR,
-                time_in_force VARCHAR DEFAULT 'Day',
-                metadata JSONB,
-                PRIMARY KEY (run_id, order_id)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS positions (
-                run_id UUID NOT NULL,
-                timestamp TIMESTAMPTZ NOT NULL,
-                symbol VARCHAR NOT NULL,
-                quantity DOUBLE PRECISION NOT NULL,
-                avg_cost DOUBLE PRECISION,
-                market_price DOUBLE PRECISION,
-                unrealized_pnl DOUBLE PRECISION,
-                realized_pnl DOUBLE PRECISION,
-                currency VARCHAR(3) DEFAULT 'USD',
-                PRIMARY KEY (run_id, timestamp, symbol)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS risk_events (
-                run_id UUID NOT NULL,
-                timestamp TIMESTAMPTZ NOT NULL,
-                event_type VARCHAR NOT NULL,
-                limit_name VARCHAR NOT NULL,
-                symbol VARCHAR,
-                current_value DOUBLE PRECISION,
-                limit_value DOUBLE PRECISION,
-                breach_amount DOUBLE PRECISION,
-                severity VARCHAR,
-                action_taken VARCHAR,
-                metadata JSONB,
-                PRIMARY KEY (run_id, timestamp, limit_name, event_type)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS signals (
-                run_id UUID NOT NULL,
-                timestamp TIMESTAMPTZ NOT NULL,
-                signal_name VARCHAR NOT NULL,
-                symbol VARCHAR NOT NULL,
-                direction VARCHAR,
-                strength DOUBLE PRECISION,
-                confidence DOUBLE PRECISION,
-                features JSONB,
-                metadata JSONB,
-                PRIMARY KEY (run_id, timestamp, signal_name, symbol)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS calculated_curves (
-                run_id UUID NOT NULL,
-                as_of TIMESTAMPTZ NOT NULL,
-                curve_type VARCHAR NOT NULL,
-                currency VARCHAR(3) NOT NULL,
-                pillar_dates JSONB,
-                zero_rates JSONB,
-                discount_factors JSONB,
-                forward_rates JSONB,
-                interpolation VARCHAR,
-                success BOOLEAN DEFAULT true,
-                error_message VARCHAR,
-                PRIMARY KEY (run_id, as_of, curve_type, currency)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS calculated_basis (
-                run_id UUID NOT NULL,
-                as_of TIMESTAMPTZ NOT NULL,
-                basis_type VARCHAR NOT NULL,
-                instrument_id VARCHAR NOT NULL,
-                futures_code VARCHAR,
-                gross_basis DOUBLE PRECISION,
-                net_basis DOUBLE PRECISION,
-                gross_basis_32nds DOUBLE PRECISION,
-                net_basis_32nds DOUBLE PRECISION,
-                implied_repo DOUBLE PRECISION,
-                conversion_factor DOUBLE PRECISION,
-                carry DOUBLE PRECISION,
-                is_ctd BOOLEAN DEFAULT false,
-                ctd_rank INTEGER,
-                metadata JSONB,
-                PRIMARY KEY (run_id, as_of, basis_type, instrument_id)
-            )
-        )");
-
-        query(R"(
-            CREATE TABLE IF NOT EXISTS analytics_summary (
-                run_id UUID NOT NULL,
-                metric_name VARCHAR NOT NULL,
-                metric_value DOUBLE PRECISION NOT NULL,
-                as_of TIMESTAMPTZ NOT NULL,
-                category VARCHAR,
-                metadata JSONB,
-                PRIMARY KEY (run_id, metric_name, as_of)
-            )
-        )");
-
-        spdlog::debug("Output schema initialized");
-    }
 };
 
 // ============================================================================
@@ -538,6 +568,7 @@ struct RunInfo {
     string git_commit;
 };
 
+// Returns the new run's id. Throws on failure.
 auto start_run(DataStore& db, string_view name, string_view git_commit = "",
                string_view config_json = "{}") -> string {
     auto result = db.execute("INSERT INTO runs (name, git_commit, config) "
@@ -545,8 +576,7 @@ auto start_run(DataStore& db, string_view name, string_view git_commit = "",
                              string{name}, string{git_commit}, string{config_json});
 
     if (result.empty()) {
-        spdlog::error("Failed to start run");
-        return "";
+        throw std::runtime_error{"failed to start run: INSERT returned no run_id"};
     }
     return result[0][0].as<string>();
 }

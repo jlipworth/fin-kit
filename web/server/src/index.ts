@@ -64,10 +64,12 @@ const server = Bun.serve<WsData>({
 });
 
 // Start Redis consumer → fan out to WebSocket clients and persist.
-// Persistence is awaited so the message is not ACKed before the write lands.
-startConsumer(async (stream, data) => {
-  fanOut(stream, data);
-  await persistMessage(stream, data);
+// A message is ACKed once persistence settles; transient failures are retried.
+startConsumer({ deliver: fanOut, persist: persistMessage }).catch((err) => {
+  // The loop handles its own errors, so this is a bug: exit rather than keep
+  // serving a dashboard that will never update.
+  console.error("[server] consumer stopped:", err);
+  process.exit(1);
 });
 
 console.log(`[server] listening on http://localhost:${server.port}`);
