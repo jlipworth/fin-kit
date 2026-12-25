@@ -102,7 +102,9 @@ export class StreamConsumer {
     for (const prefix of prefixes) {
       let cursor = "0";
       do {
-        const [next, keys] = await client.scan(cursor, "MATCH", `${prefix}*`, "COUNT", 100);
+        const [next, keys] = await client.scan(
+          cursor, "MATCH", `${prefix}*`, "COUNT", 100, "TYPE", "stream",
+        );
         cursor = next;
         for (const key of keys) {
           if (this.knownStreams.has(key)) continue;
@@ -110,8 +112,10 @@ export class StreamConsumer {
           // consumer loop — otherwise XREADGROUP races the creation and the
           // whole multi-stream read fails with NOGROUP.
           try {
-            await client.xgroup("CREATE", key, group, "0", "MKSTREAM");
+            await client.xgroup("CREATE", key, group, "0");
           } catch (err) {
+            // Deleted since the scan. Without MKSTREAM it is not resurrected.
+            if (String(err).includes("requires the key to exist")) continue;
             if (!String(err).includes("BUSYGROUP")) {
               console.error(`[redis] group create failed for ${key}:`, err);
               continue; // retry on the next scan
@@ -165,7 +169,10 @@ export class StreamConsumer {
     if (!String(err).includes("NOGROUP")) return;
 
     // Redis restarted without its state, or a stream was deleted. One missing
-    // group fails the whole read, so rebuild the list from what exists now.
+    // group fails the whole read, so rebuild the list from what exists now. A
+    // scan already running may have skipped streams it thinks are known, so let
+    // it finish and start another.
+    while (this.discovery) await this.discovery.catch(() => {});
     this.knownStreams.clear();
     this.lastDelivered.clear();
     this.unacked.clear();

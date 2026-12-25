@@ -27,7 +27,8 @@ The `finkit.data` module provides:
 ```cpp
 auto default_config_paths() -> vector<fs::path>;
 auto load_config(const fs::path& path) -> optional<Config>;
-auto load_config() -> Config;  // Auto-discovers config file
+auto load_config() -> Config;  // Environment variables, then the first config file
+auto load_database_config_from_env() -> optional<DatabaseConfig>;
 ```
 
 Config files searched in order:
@@ -37,21 +38,39 @@ Config files searched in order:
 
 ### Environment Variables
 
-Connection parameters can also be set via environment variables (checked before TOML):
+Connection parameters can also be set via environment variables. If a host is
+set, they replace the whole TOML `[database]` section; otherwise they are ignored.
 
-| Variable | Fallback | Purpose |
-|----------|----------|---------|
-| `TSDB_HOST` / `POSTGRES_HOST` | `localhost` | Database host |
-| `TSDB_PORT` / `POSTGRES_PORT` | `5432` | Database port |
-| `TSDB_DATABASE` / `POSTGRES_DB` | `finkit` | Database name |
-| `TSDB_USER` / `POSTGRES_USER` | `finkit` | Username |
-| `TSDB_PASSWORD` / `POSTGRES_PASSWORD` | (none) | Password |
+| Variable | Fallback | Default | Purpose |
+|----------|----------|---------|---------|
+| `TSDB_HOST` | `POSTGRES_HOST` | (none: use TOML) | Database host |
+| `TSDB_PORT` | `POSTGRES_PORT` | `5432` | Database port |
+| `TSDB_DATABASE` | `POSTGRES_DB` | `finkit` | Database name |
+| `TSDB_USER` | `POSTGRES_USER` | (empty) | Username |
+| `TSDB_PASSWORD` | `POSTGRES_PASSWORD` | (empty) | Password |
+
+- An empty variable counts as unset, so `TSDB_HOST=""` uses `POSTGRES_HOST`.
+- The port must be a whole number from 1 to 65535. Anything else logs a warning
+  and uses 5432.
 
 ## Data Store
 
 ### DataStore
 
 Unified read/write access to TimescaleDB. The schema is shared with the Python repo, so market data written by the Python pipeline is directly available.
+
+| Method | Purpose |
+|--------|---------|
+| `query(sql)` | Run SQL without parameters or an explicit transaction |
+| `execute(sql, args...)` | Run one parameterized statement in a transaction |
+| `with_transaction(fn)` | Run `fn(pqxx::work&)` in one transaction; `fn` must not call back into the `DataStore` |
+| `bulk_insert(table, columns, rows)` | Load rows with `COPY`, all or nothing; returns the row count |
+| `ensure_schema()` | Create missing tables and migrate old ones |
+
+`ensure_schema()` is idempotent, runs as one transaction, and may be called by
+several processes at once. It widens the primary key of `risk_events` tables
+that predate `symbol` being part of it. That migration holds an exclusive lock
+on the table and changes `NULL` symbols to `''` (portfolio-level events).
 
 **Read tables** (populated by Python repo):
 - `timeseries_ohlcv` - OHLCV price bars (external — owned/created by the Python repo)
@@ -68,6 +87,7 @@ Unified read/write access to TimescaleDB. The schema is shared with the Python r
 - `equity` - Portfolio equity curve
 - `signals`, `risk_events` - Strategy outputs
 - `calculated_curves`, `calculated_basis` - Computed analytics
+- `analytics_summary` - Performance metrics
 
 ### Factory Functions
 
@@ -83,9 +103,10 @@ The factories return `unique_ptr<DataStore>`, so access members with `->`
 ## Run Management
 
 ```cpp
-auto start_run(DataStore& db, string_view name, ...) -> string;
+auto start_run(DataStore& db, string_view name, string_view git_commit = "",
+               string_view config_json = "{}") -> string;  // returns the run_id
 void complete_run(DataStore& db, string_view run_id);
-void fail_run(DataStore& db, string_view run_id, string_view error_msg);
+void fail_run(DataStore& db, string_view run_id, string_view error_msg = "");
 ```
 
 ## Dependencies

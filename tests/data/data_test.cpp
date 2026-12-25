@@ -171,6 +171,65 @@ TEST_F(EnvConfigTest, InvalidPortFallsBackToDefault) {
     EXPECT_EQ(cfg->port, 5432);
 }
 
+TEST_F(EnvConfigTest, PortMustBeAWholeNumberInRange) {
+    set("TSDB_HOST", "db");
+    for (const char* bad : {"0", "-1", "65536", "99999999999", "5433x", "5433 ", " 5433", "+5433",
+                            "0x1538", "54.33"}) {
+        set("TSDB_PORT", bad);
+        auto cfg = load_database_config_from_env();
+        ASSERT_TRUE(cfg);
+        EXPECT_EQ(cfg->port, 5432) << "TSDB_PORT='" << bad << "'";
+    }
+    for (int good : {1, 5433, 65535}) {
+        set("TSDB_PORT", std::to_string(good).c_str());
+        auto cfg = load_database_config_from_env();
+        ASSERT_TRUE(cfg);
+        EXPECT_EQ(cfg->port, good);
+    }
+}
+
+TEST_F(EnvConfigTest, EmptyPrimaryUsesFallback) {
+    for (const char* name :
+         {"TSDB_HOST", "TSDB_PORT", "TSDB_DATABASE", "TSDB_USER", "TSDB_PASSWORD"})
+        set(name, "");
+    set("POSTGRES_HOST", "fallback");
+    set("POSTGRES_PORT", "6543");
+    set("POSTGRES_DB", "prices");
+    set("POSTGRES_USER", "reader");
+    set("POSTGRES_PASSWORD", "pw");
+    auto cfg = load_database_config_from_env();
+    ASSERT_TRUE(cfg);
+    EXPECT_EQ(cfg->host, "fallback");
+    EXPECT_EQ(cfg->port, 6543);
+    EXPECT_EQ(cfg->database, "prices");
+    EXPECT_EQ(cfg->user, "reader");
+    EXPECT_EQ(cfg->password, "pw");
+}
+
+TEST_F(EnvConfigTest, EmptyValuesCountAsUnset) {
+    set("TSDB_HOST", "");
+    set("POSTGRES_HOST", "");
+    EXPECT_FALSE(load_database_config_from_env());
+
+    set("TSDB_HOST", "db");
+    set("TSDB_PORT", "");
+    set("TSDB_DATABASE", "");
+    set("TSDB_PASSWORD", "");
+    auto cfg = load_database_config_from_env();
+    ASSERT_TRUE(cfg);
+    EXPECT_EQ(cfg->port, 5432);
+    EXPECT_EQ(cfg->database, "finkit");
+    EXPECT_EQ(cfg->password, "");
+}
+
+TEST(SchemaTest, RiskEventsMigrationLocksBeforeWriting) {
+    const auto lock = OUTPUT_SCHEMA_SQL.find("LOCK TABLE risk_events IN ACCESS EXCLUSIVE MODE");
+    const auto update = OUTPUT_SCHEMA_SQL.find("UPDATE risk_events");
+    ASSERT_NE(lock, std::string_view::npos);
+    ASSERT_NE(update, std::string_view::npos);
+    EXPECT_LT(lock, update);
+}
+
 class ConfigFileTest : public ::testing::Test {
 protected:
     void SetUp() override {

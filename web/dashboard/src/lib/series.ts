@@ -19,6 +19,25 @@ export function toSeriesPoint({ price, timestamp }: PricePoint): SeriesPoint | n
   return { time, value };
 }
 
+/** Format a price for display, or null if it is missing or malformed. */
+export function formatPrice(price: string): string | null {
+  const value = parseFloat(price);
+  return Number.isFinite(value) ? value.toFixed(4) : null;
+}
+
+/**
+ * Append a live point to a buffer in ascending time order, keeping only the
+ * latest point per second and at most `max` points.
+ */
+export function bufferLivePoint(buffer: SeriesPoint[], point: SeriesPoint, max: number) {
+  if (buffer[buffer.length - 1]?.time === point.time) {
+    buffer[buffer.length - 1] = point;
+    return;
+  }
+  buffer.push(point);
+  if (buffer.length > max) buffer.shift();
+}
+
 /**
  * Merge history with live points received while it was loading, into the
  * strictly ascending order the chart requires. Where several points share a

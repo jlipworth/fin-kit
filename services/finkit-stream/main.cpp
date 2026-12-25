@@ -185,23 +185,31 @@ void flush(redis::Redis& r, const Batch& batch, Fields& fields) {
     pipe.command("EXEC");
 
     auto replies = pipe.exec();
-    const auto& result = replies.get(replies.size() - 1);
-    if (result.type != REDIS_REPLY_ARRAY) {
-        // Prefer the first rejection over the generic EXECABORT.
-        for (std::size_t i = 0; i < replies.size(); ++i) {
-            const auto& reply = replies.get(i);
-            if (reply.type == REDIS_REPLY_ERROR)
-                throw std::runtime_error{std::string{reply.str, reply.len}};
-        }
+    // get() throws on an error reply. Check the queued commands before EXEC, so
+    // the cause (OOM, READONLY, NOPERM, ...) is reported and not EXECABORT.
+    const auto exec_index = replies.size() - 1;
+    for (std::size_t i = 0; i < exec_index; ++i)
+        replies.get(i);
+
+    // EXEC returns one element per queued command: the XADDs, then the XACKs.
+    const auto xack_offset = batch.quotes.size();
+    const auto& result = replies.get(exec_index);
+    if (result.type != REDIS_REPLY_ARRAY || result.elements != xack_offset + batch.acks.size())
         throw std::runtime_error{"unexpected EXEC reply"};
-    }
-    // Errors inside EXEC (e.g. WRONGTYPE on an output key) are permanent and do
-    // not roll back the ACKs, so retrying would not help: report them.
+
     for (std::size_t i = 0; i < result.elements; ++i) {
         const auto* reply = result.element[i];
-        if (reply->type == REDIS_REPLY_ERROR)
-            std::cerr << "[finkit-stream] command failed: "
-                      << std::string_view{reply->str, reply->len} << "\n";
+        if (reply != nullptr && reply->type != REDIS_REPLY_ERROR)
+            continue;
+        const auto error = reply != nullptr ? std::string{reply->str, reply->len}
+                                            : std::string{"missing reply in EXEC"};
+        // The inputs are still pending. Throw so the caller backs off instead
+        // of rereading and republishing them in a tight loop.
+        if (i >= xack_offset)
+            throw std::runtime_error{"XACK failed: " + error};
+        // A failed XADD (e.g. WRONGTYPE on an output key) is permanent and does
+        // not roll back the ACKs, so retrying would not help: report it.
+        std::cerr << "[finkit-stream] command failed: " << error << "\n";
     }
 }
 

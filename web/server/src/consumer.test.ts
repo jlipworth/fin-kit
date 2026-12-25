@@ -13,6 +13,8 @@ const RETRY: PersistResult = { persisted: false, retryable: true };
 /** In-memory model of the Redis consumer-group commands the consumer uses. */
 class FakeRedis implements StreamClient {
   streams = new Map<string, [string, string[]][]>();
+  /** Keys that do not hold a stream. */
+  otherKeys = new Set<string>();
   groups = new Map<string, { delivered: number; pending: Set<string> }>();
   acked: string[] = [];
   failNext: Partial<Record<"scan" | "xreadgroup" | "xack", Error>> = {};
@@ -32,12 +34,22 @@ class FakeRedis implements StreamClient {
     if (err) throw err;
   }
 
-  async scan(_cursor: string, _match: string, glob: string): Promise<[string, string[]]> {
+  async scan(...args: any[]): Promise<[string, string[]]> {
     this.maybeFail("scan");
-    return ["0", [...this.streams.keys()].filter((k) => k.startsWith(glob.slice(0, -1)))];
+    const glob: string = args[args.indexOf("MATCH") + 1];
+    const type = args.includes("TYPE") ? args[args.indexOf("TYPE") + 1] : null;
+    const keys = [...this.streams.keys(), ...(type === "stream" ? [] : this.otherKeys)];
+    return ["0", keys.filter((k) => k.startsWith(glob.slice(0, -1)))];
   }
 
-  async xgroup(_create: string, stream: string) {
+  async xgroup(_create: string, stream: string, _group: string, _id: string, option?: string) {
+    if (this.otherKeys.has(stream)) throw new Error("WRONGTYPE Operation against a key");
+    if (!this.streams.has(stream)) {
+      if (option !== "MKSTREAM") {
+        throw new Error("ERR The XGROUP subcommand requires the key to exist.");
+      }
+      this.streams.set(stream, []);
+    }
     if (this.groups.has(stream)) throw new Error("BUSYGROUP Consumer Group name already exists");
     this.groups.set(stream, { delivered: 0, pending: new Set() });
     return "OK";
@@ -252,6 +264,65 @@ describe("StreamConsumer", () => {
     s.redis.failNext.scan = new Error("LOADING");
     await s.consumer.recover(new Error("NOGROUP"));
     await s.consumer.discover(); // the next periodic scan
+    await s.consumer.step();
+    expect(s.persisted).toEqual(["1"]);
+  });
+
+  test("recovery rescans after a discovery that was already running", async () => {
+    const s = setup();
+    s.redis.add("market:a", "1");
+    await s.consumer.discover();
+    await s.consumer.step();
+
+    // A periodic scan has listed the keys but not yet received the reply, so it
+    // will skip market:a as already known.
+    const scan = s.redis.scan.bind(s.redis);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const spy = spyOn(s.redis, "scan").mockImplementationOnce(async (...args) => {
+      const reply = await scan(...args);
+      await gate;
+      return reply;
+    });
+    const inFlight = s.consumer.discover();
+    s.redis.groups.clear();
+    s.redis.add("market:a", "2");
+    const recovery = s.consumer.recover(new Error("NOGROUP"));
+    release();
+    await Promise.all([inFlight, recovery]);
+    expect(spy).toHaveBeenCalledTimes(2);
+
+    await s.consumer.step();
+    expect(s.persisted).toEqual(["1", "1", "2"]); // the new group starts at 0
+  });
+
+  test("recovery survives the failure of a discovery that was already running", async () => {
+    const s = setup();
+    s.redis.add("market:a", "1");
+    s.redis.failNext.scan = new Error("LOADING");
+    const inFlight = s.consumer.discover().catch((e) => e);
+    await s.consumer.recover(new Error("NOGROUP"));
+    expect(String(await inFlight)).toContain("LOADING");
+    await s.consumer.step();
+    expect(s.persisted).toEqual(["1"]);
+  });
+
+  test("ignores keys that are not streams", async () => {
+    const s = setup();
+    s.redis.otherKeys.add("market:config");
+    s.redis.add("market:a", "1");
+    const xgroup = spyOn(s.redis, "xgroup");
+    await s.consumer.discover();
+    expect(xgroup.mock.calls.map(([, key]) => key)).toEqual(["market:a"]);
+  });
+
+  test("does not recreate a stream deleted between the scan and the group creation", async () => {
+    const s = setup();
+    s.redis.add("market:a", "1");
+    spyOn(s.redis, "scan").mockImplementationOnce(async () => ["0", ["market:gone", "market:a"]]);
+    await s.consumer.discover();
+    expect([...s.redis.streams.keys()]).toEqual(["market:a"]);
+    expect(console.error).not.toHaveBeenCalled();
     await s.consumer.step();
     expect(s.persisted).toEqual(["1"]);
   });

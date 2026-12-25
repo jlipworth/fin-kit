@@ -11,16 +11,21 @@ This document explains how dependencies are versioned and updated in fin-kit.
 - **Environment setup / install order:** [SETUP.md](SETUP.md)
 - **Local runtime services:** [LOCAL_SERVICES.md](LOCAL_SERVICES.md)
 - **Dependency versions:** `conanfile.py`, `scripts/build-quantlib.sh`,
-  `CMakeLists.txt`, and `pyproject.toml`
+  `CMakeLists.txt`, `ci/`, the `pyproject.toml` files, and `web/*/package.json`
 
 ## Version Sources
 
 | Dependency | File | Format | Datasource |
 |------------|------|--------|------------|
 | Conan packages | `conanfile.py` | `self.requires("pkg/x.y.z")` | Conan Center |
-| QuantLib | `scripts/build-quantlib.sh` | `QUANTLIB_VERSION:-x.y` | GitHub Releases |
+| QuantLib | `scripts/build-quantlib.sh`, `ci/build-deps.sh`, `ci/Dockerfile`, `CMakeLists.txt` | See [patterns](#regex-pattern-reference) | GitHub Releases |
 | GoogleTest | `CMakeLists.txt` | `GIT_TAG vx.y.z` | GitHub Tags |
 | Python tools | `pyproject.toml` | Standard | PyPI |
+| LSEG adapter | `adapters/lseg/pyproject.toml` | Standard | PyPI, `jl-lseg-toolkit` submodule |
+| Web server and dashboard | `web/*/package.json` | Standard | npm |
+
+CMake links each library only to the modules that use it; see the library table
+in [architecture.md](architecture.md#module-dependency-graph).
 
 ## Renovatebot Configuration
 
@@ -33,7 +38,7 @@ Renovatebot is configured via `renovate.json` to automatically create PRs when d
    - Checks Conan Center for new versions
 
 2. **QuantLib**
-   - Regex matches `QUANTLIB_VERSION:-x.y` in `scripts/build-quantlib.sh`
+   - Regexes match the version in all four files, so they are updated together
    - Checks GitHub releases for `lballabio/QuantLib`
 
 3. **GoogleTest**
@@ -72,10 +77,13 @@ Set the version and rebuild:
 QUANTLIB_VERSION=1.41 ./scripts/build-quantlib.sh
 ```
 
-Or edit the default in `scripts/build-quantlib.sh`:
+To change it permanently, edit the default in `scripts/build-quantlib.sh`:
 ```bash
 QUANTLIB_VERSION="${QUANTLIB_VERSION:-1.41}"
 ```
+
+and make the same change in `ci/build-deps.sh`, `ci/Dockerfile`, and
+`find_package(QuantLib ...)` in `CMakeLists.txt`.
 
 ### GoogleTest
 
@@ -104,5 +112,7 @@ If file formats change, update `renovate.json`. Test patterns at https://regex10
 | Pattern | Matches |
 |---------|---------|
 | `self\.requires\("(?<depName>[^/]+)/(?<currentValue>[^"]+)"\)` | `self.requires("libpqxx/7.9.2")` |
-| `QUANTLIB_VERSION="\$\{QUANTLIB_VERSION:-(?<currentValue>[^}]+)\}` | `QUANTLIB_VERSION:-1.40` |
+| `QUANTLIB_VERSION="?\$\{QUANTLIB_VERSION:-(?<currentValue>[^}]+)\}` | `QUANTLIB_VERSION="${QUANTLIB_VERSION:-1.40}` |
+| `ENV QUANTLIB_VERSION=(?<currentValue>[\d.]+)` | `ENV QUANTLIB_VERSION=1.40` |
+| `find_package\(QuantLib (?<currentValue>[\d.]+)` | `find_package(QuantLib 1.40` |
 | `GIT_TAG\s+(?<currentValue>v[\d.]+)` | `GIT_TAG v1.14.0` |

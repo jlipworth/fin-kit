@@ -2,6 +2,7 @@ module;
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -16,6 +17,7 @@ module;
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <toml++/toml.hpp>
 #include <type_traits>
 #include <utility>
@@ -61,13 +63,24 @@ struct Config {
     BacktestConfig backtest;
 };
 
-// Helper: read env var with primary/fallback prefix
+// Helper: read env var with primary/fallback prefix. An empty value counts as
+// unset, so TSDB_HOST="" (e.g. a blank line in an env file) uses the fallback.
 auto env_or(const char* primary, const char* fallback) -> optional<string> {
-    if (auto v = std::getenv(primary))
-        return string{v};
-    if (auto v = std::getenv(fallback))
-        return string{v};
+    for (const char* name : {primary, fallback}) {
+        if (const char* v = std::getenv(name); v != nullptr && *v != '\0')
+            return string{v};
+    }
     return std::nullopt;
+}
+
+// Parse a TCP port: decimal digits only, in [1, 65535].
+auto parse_port(string_view text) -> optional<int> {
+    int port = 0;
+    const char* end = text.data() + text.size();
+    auto [ptr, ec] = std::from_chars(text.data(), end, port);
+    if (ec != std::errc{} || ptr != end || port < 1 || port > 65535)
+        return std::nullopt;
+    return port;
 }
 
 auto load_database_config_from_env() -> optional<DatabaseConfig> {
@@ -78,11 +91,10 @@ auto load_database_config_from_env() -> optional<DatabaseConfig> {
     DatabaseConfig cfg;
     cfg.host = *host;
     if (auto p = env_or("TSDB_PORT", "POSTGRES_PORT")) {
-        try {
-            cfg.port = std::stoi(*p);
-        } catch (...) {
-            spdlog::warn("Invalid port '{}', using default 5432", *p);
-        }
+        if (auto port = parse_port(*p))
+            cfg.port = *port;
+        else
+            spdlog::warn("Invalid port '{}', using default {}", *p, cfg.port);
     }
     cfg.database = env_or("TSDB_DATABASE", "POSTGRES_DB").value_or("finkit");
     cfg.user = env_or("TSDB_USER", "POSTGRES_USER").value_or("");
@@ -467,6 +479,10 @@ inline constexpr string_view OUTPUT_SCHEMA_SQL = R"sql(
                 AND a.attnum = ANY (c.conkey)
           );
         IF FOUND THEN
+            -- Take the strongest lock first: a row with a NULL symbol inserted
+            -- after the UPDATE would fail SET NOT NULL, and upgrading the
+            -- UPDATE's lock could deadlock with other writers.
+            LOCK TABLE risk_events IN ACCESS EXCLUSIVE MODE;
             UPDATE risk_events SET symbol = '' WHERE symbol IS NULL;
             EXECUTE format('ALTER TABLE risk_events DROP CONSTRAINT %I', old_key);
             ALTER TABLE risk_events

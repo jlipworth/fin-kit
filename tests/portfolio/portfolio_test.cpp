@@ -132,6 +132,14 @@ TEST(PortfolioSnapshotTest, RejectsMixedDates) {
     EXPECT_THROW(load_rows(rows), SnapshotError);
 }
 
+TEST(PortfolioSnapshotTest, RejectsMalformedDates) {
+    for (std::string date : {"-001-01-01", "+001-01-01", "2026--1-01", "2026-01--1", "2026-1-001",
+                             " 026-01-01", "2026-02-30", "2026-13-01", "2026/07/31", ""}) {
+        auto row = "1," + date + ",A1,Account,Taxable,cash,$CASH.USD,Cash,,,,5.00,USD,,,,Cash\n";
+        EXPECT_EQ(error_for(HEADER + row), "row 2: invalid as_of date " + date);
+    }
+}
+
 TEST(PortfolioSnapshotTest, RejectsDuplicateAccountSymbol) {
     auto rows =
         std::string{"1,2026-07-31,A1,Account,Taxable,cash,$CASH.USD,Cash,,,,5.00,USD,,,,Cash\n"
