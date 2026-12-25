@@ -172,8 +172,8 @@ ctest --test-dir build/build/Release --output-on-failure
 | Ninja | Homebrew/Linuxbrew | Required for C++20 module scanning |
 | QuantLib 1.40 | Built from source | Must use LLVM libc++ |
 | libpqxx | Conan (built) | PostgreSQL/TimescaleDB client |
+| redis-plus-plus | Conan (built) | Redis client (streaming) |
 | spdlog | Conan (built) | Logging (fmt is transitive) |
-| nlohmann_json | Conan (header-only) | JSON parsing |
 | tomlplusplus | Conan (header-only) | TOML parsing |
 | eigen | Conan (header-only) | Linear algebra |
 

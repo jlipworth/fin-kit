@@ -1,6 +1,7 @@
 add_executable(var_test var_test.cpp)
 
-target_link_libraries(var_test PRIVATE finkit::risk finkit::stats GTest::gtest_main)
+target_link_libraries(var_test PRIVATE finkit::risk finkit::stats
+                                       GTest::gtest_main)
 
 gtest_discover_tests(var_test)
 

@@ -347,7 +347,7 @@ public:
         // the previous inline computation, so pinned expected values are preserved.
         result_.sharpe_ratio = stats::sharpe_ratio(returns_span);
         // Sortino: downside deviation (population divisor n over all obs), target 0.
-        // Returns 0 when there are fewer than 2 sub-target observations.
+        // Returns 0 when there are no sub-target observations.
         result_.sortino_ratio = stats::sortino_ratio(returns_span);
         // Calmar: geometric annualized return / max drawdown, both derived from the
         // return series (max drawdown here is the return-series drawdown, which may

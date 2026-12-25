@@ -120,9 +120,10 @@ TEST(IntegrationTest, FullBacktestKnownPnL) {
     //   NAV path 100000, 100000, 99500, 101000 ⇒ returns above.
     //   mean = 401/159200 = 0.0025188442211055272.
     //
-    // Sortino (stats convention): only ONE sub-target (< 0) observation (-0.005),
-    // and the standalone sortino_ratio needs >= 2 downside observations ⇒ 0.0.
-    EXPECT_DOUBLE_EQ(r.sortino_ratio, 0.0);
+    // Sortino (stats convention): one sub-target (< 0) observation (-0.005) over
+    // n = 4 ⇒ downside_dev = sqrt(0.005^2 / 4) = 0.0025 ⇒
+    //   (mean / 0.0025) * sqrt(252) = 15.994164960857804.
+    EXPECT_NEAR(r.sortino_ratio, 15.994164960857804, 1e-9);
     // CAGR (geometric, years = n/252 = 4/252): total_return = 0.01 ⇒
     //   (1.01)^(252/4) − 1 = 1.01^63 − 1 = 0.8717444252272819.
     EXPECT_NEAR(r.cagr, 0.8717444252272819, 1e-9);

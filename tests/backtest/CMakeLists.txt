@@ -12,7 +12,8 @@ gtest_discover_tests(realism_test)
 
 add_executable(integration_test integration_test.cpp)
 
-target_link_libraries(integration_test PRIVATE finkit::backtest GTest::gtest_main)
+target_link_libraries(integration_test PRIVATE finkit::backtest
+                                               GTest::gtest_main)
 
 gtest_discover_tests(integration_test)
 
