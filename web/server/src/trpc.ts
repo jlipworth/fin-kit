@@ -1,6 +1,6 @@
 import { initTRPC, TRPCError } from "@trpc/server";
 import * as v from "valibot";
-import { getSql } from "./persist";
+import { ensureSql } from "./persist";
 
 const t = initTRPC.create();
 
@@ -52,7 +52,14 @@ export const appRouter = t.router({
         ),
       )
       .query(async ({ input }) => {
-        const sql = getSql();
+        const sql = await ensureSql().catch((cause) => {
+          console.error("[trpc] TimescaleDB unavailable:", cause);
+          throw new TRPCError({
+            code: "SERVICE_UNAVAILABLE",
+            message: "TimescaleDB unavailable",
+            cause,
+          });
+        });
         if (!sql) {
           throw new TRPCError({
             code: "PRECONDITION_FAILED",

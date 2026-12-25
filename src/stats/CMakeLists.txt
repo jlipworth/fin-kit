@@ -11,7 +11,7 @@ target_sources(
          stats-signals.cppm
          stats-returns.cppm)
 
-target_link_libraries(finkit_stats PUBLIC spdlog::spdlog Eigen3::Eigen)
+target_link_libraries(finkit_stats PUBLIC Eigen3::Eigen)
 
 target_compile_features(finkit_stats PUBLIC cxx_std_20)
 

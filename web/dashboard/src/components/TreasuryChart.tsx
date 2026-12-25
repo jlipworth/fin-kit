@@ -1,10 +1,17 @@
 import { useEffect, useRef } from "react";
 import { createChart, type IChartApi, type ISeriesApi, type LineData, type Time } from "lightweight-charts";
-import { mergeSeries, toSeriesPoint, type PricePoint, type SeriesPoint } from "../lib/series";
+import {
+  bufferLivePoint,
+  formatPrice,
+  mergeSeries,
+  toSeriesPoint,
+  type PricePoint,
+  type SeriesPoint,
+} from "../lib/series";
 
 export type HistoryPoint = PricePoint;
 
-/** Live points kept while waiting for history, which may never arrive. */
+/** Live points (one per second) kept while history is loading. */
 const MAX_BUFFERED_POINTS = 10_000;
 
 const toLineData = ({ time, value }: SeriesPoint): LineData<Time> => ({ time: time as Time, value });
@@ -12,16 +19,18 @@ const toLineData = ({ time, value }: SeriesPoint): LineData<Time> => ({ time: ti
 interface TreasuryChartProps {
   latest: PricePoint | undefined;
   history?: HistoryPoint[];
+  /** The history request has finished, successfully or not. */
+  historySettled: boolean;
   label: string;
   dimmed?: boolean;
 }
 
-export function TreasuryChart({ latest, history, label, dimmed }: TreasuryChartProps) {
+export function TreasuryChart({ latest, history, historySettled, label, dimmed }: TreasuryChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const lastTimeRef = useRef<number>(0);
-  const historySeededRef = useRef(false);
+  const historyDoneRef = useRef(false);
   const liveBufferRef = useRef<SeriesPoint[]>([]);
 
   useEffect(() => {
@@ -63,46 +72,49 @@ export function TreasuryChart({ latest, history, label, dimmed }: TreasuryChartP
       chartRef.current = null;
       seriesRef.current = null;
       lastTimeRef.current = 0;
-      historySeededRef.current = false;
+      historyDoneRef.current = false;
       liveBufferRef.current = [];
     };
   }, []);
 
   // Seed the series once from tRPC history. Live points usually arrive first;
-  // setData() replaces them, so merge in the ones received so far.
+  // setData() replaces them, so merge in the ones received so far. If there is
+  // no history the chart stays live-only and the buffer is no longer needed.
   useEffect(() => {
-    if (!history || historySeededRef.current || !seriesRef.current) return;
-    const points = mergeSeries(history, liveBufferRef.current);
+    if (!historySettled || historyDoneRef.current || !seriesRef.current) return;
+    const points = history ? mergeSeries(history, liveBufferRef.current) : [];
     if (points.length > 0) {
       seriesRef.current.setData(points.map(toLineData));
       lastTimeRef.current = points[points.length - 1].time;
     }
-    historySeededRef.current = true;
+    historyDoneRef.current = true;
     liveBufferRef.current = [];
-  }, [history]);
+  }, [history, historySettled]);
 
+  // Depend on the values: `latest` is a new object on every render, including
+  // those caused by other streams.
+  const price = latest?.price;
+  const timestamp = latest?.timestamp;
   useEffect(() => {
-    if (!latest || !seriesRef.current) return;
-    const point = toSeriesPoint(latest);
+    if (price === undefined || timestamp === undefined || !seriesRef.current) return;
+    const point = toSeriesPoint({ price, timestamp });
     // series.update() throws on out-of-order times; skip stale points.
     if (!point || point.time < lastTimeRef.current) return;
     seriesRef.current.update(toLineData(point));
     lastTimeRef.current = point.time;
 
-    if (!historySeededRef.current) {
-      const buffer = liveBufferRef.current;
-      buffer.push(point);
-      if (buffer.length > MAX_BUFFERED_POINTS) buffer.shift();
+    if (!historyDoneRef.current) {
+      bufferLivePoint(liveBufferRef.current, point, MAX_BUFFERED_POINTS);
     }
-  }, [latest]);
+  }, [price, timestamp]);
+
+  const priceText = price === undefined ? null : formatPrice(price);
 
   return (
     <div className={`chart-panel${dimmed ? " dimmed" : ""}`}>
       <div className="chart-header">
         <span className="chart-label">{label}</span>
-        {latest && (
-          <span className="chart-price">{parseFloat(latest.price).toFixed(4)}</span>
-        )}
+        {priceText !== null && <span className="chart-price">{priceText}</span>}
       </div>
       <div className="chart-container" ref={containerRef} />
     </div>

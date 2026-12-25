@@ -81,7 +81,7 @@ External libraries, by the modules that use them directly:
 |---------|---------|
 | QuantLib | `types`, `bootstrap`, `basis`, `valuation`, `curves`, `analysis`, `backtest` |
 | Eigen | `stats`, `valuation`, `risk` |
-| spdlog | `core`, `data`, `bootstrap`, `basis`, `valuation`, `curves`, `analysis` |
+| spdlog | `core`, `data`, `bootstrap`, `basis`, `valuation` |
 | libpqxx, toml++ | `data` |
 | libuuid | `backtest` |
 

@@ -77,8 +77,10 @@ steps:
   python:
     image: *image
     commands:
-      - uv run python -m compileall -q conanfile.py adapters/mock adapters/lseg/ingest.py
-      - uvx ruff@0.14.10 check conanfile.py adapters/mock adapters/lseg/ingest.py
+      - uv run python -m compileall -q conanfile.py adapters/mock adapters/lseg/ingest.py adapters/lseg/test_ingest.py
+      - uvx ruff@0.14.10 check conanfile.py adapters/mock adapters/lseg/ingest.py adapters/lseg/test_ingest.py
+      # --no-project: the adapter's own environment needs the jl-lseg-toolkit submodule
+      - uv run --no-project --with pandas --with redis python -m unittest discover -s adapters/lseg -p "test_*.py"
     depends_on:
       - check-lockfile
 

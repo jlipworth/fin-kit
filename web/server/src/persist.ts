@@ -59,6 +59,7 @@ function idToDate(id: string): Date {
 /** Writes stream messages to the stream_log table. */
 export class StreamLog {
   private ready = false;
+  private setup: Promise<void> | null = null;
   private retryAt = 0;
 
   constructor(
@@ -66,34 +67,63 @@ export class StreamLog {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** Whether the schema has been set up, i.e. stream_log can be queried. */
-  get isReady(): boolean {
-    return this.ready;
-  }
-
-  /** Create the schema if this has not succeeded yet. Throws on failure. */
+  /**
+   * Create the schema if this has not succeeded yet. Throws on failure, after
+   * which the next call tries again. Concurrent calls share one attempt.
+   */
   async ensureReady() {
     if (this.ready) return;
+    this.setup ??= this.createSchema().finally(() => {
+      this.setup = null;
+    });
+    await this.setup;
+  }
+
+  private async createSchema() {
     // Create the catch-all stream log table if it doesn't exist.
     // This is a PoC approach — typed per-table inserts are a follow-up.
     await this.sql`
       CREATE TABLE IF NOT EXISTS stream_log (
         id BIGINT GENERATED ALWAYS AS IDENTITY,
         stream TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
         table_name TEXT NOT NULL,
         data JSONB NOT NULL,
         ts TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `;
+    // Tables created before entry_id existed: the Redis ids of their rows are
+    // unknown, so give each a unique placeholder. A DO block is atomic, and its
+    // ALTER locks out writers until the backfill is done.
+    await this.sql`
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_attribute
+          WHERE attrelid = 'stream_log'::regclass AND attname = 'entry_id' AND attnotnull
+        ) THEN
+          ALTER TABLE stream_log ADD COLUMN IF NOT EXISTS entry_id TEXT;
+          UPDATE stream_log SET entry_id = 'legacy-' || id WHERE entry_id IS NULL;
+          ALTER TABLE stream_log ALTER COLUMN entry_id SET NOT NULL;
+        END IF;
+      END
+      $$
+    `;
     await this.sql`
       CREATE INDEX IF NOT EXISTS idx_stream_log_stream_ts ON stream_log (stream, ts DESC)
+    `;
+    // Makes writes idempotent. ts is derived from entry_id, so it adds nothing
+    // to the key, but a hypertable's unique indexes must include it.
+    await this.sql`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_stream_log_entry ON stream_log (stream, entry_id, ts)
     `;
     this.ready = true;
     console.log("[persist] stream_log ready");
   }
 
   /**
-   * Insert one message. Never throws: a transient failure is reported as
+   * Insert one message, once: a message redelivered after a crash, a lost reply
+   * or a consumer-group reset is recognized by its id. Never throws: a transient failure is reported as
    * retryable, and the database is then left alone for RETRY_COOLDOWN_MS so an
    * outage does not stall the consumer on every message.
    */
@@ -106,8 +136,9 @@ export class StreamLog {
       await this.ensureReady();
       // Use the time Redis received the message: a retried write lands late.
       await this.sql`
-        INSERT INTO stream_log (stream, table_name, data, ts)
-        VALUES (${stream}, ${table}, ${JSON.stringify(data)}, ${idToDate(id)})
+        INSERT INTO stream_log (stream, entry_id, table_name, data, ts)
+        VALUES (${stream}, ${id}, ${table}, ${JSON.stringify(data)}, ${idToDate(id)})
+        ON CONFLICT (stream, entry_id, ts) DO NOTHING
       `;
       return { persisted: true, retryable: false };
     } catch (err) {
@@ -129,14 +160,15 @@ let log: StreamLog | null = null;
  * database is unreachable the server still starts, and messages stay pending
  * in Redis until it comes back (bounded by stream trimming).
  */
-export async function initPersistence(config?: PersistenceConfig) {
+export async function initPersistence(config?: PersistenceConfig, connect = postgres) {
   if (!config) {
+    log = null;
     console.log("[persist] TSDB_HOST not set — persistence disabled");
     return;
   }
 
   log = new StreamLog(
-    postgres({
+    connect({
       ...config,
       connect_timeout: 5,
       // StreamLog spaces out retries; don't add the library's (up to 20s).
@@ -147,7 +179,7 @@ export async function initPersistence(config?: PersistenceConfig) {
     await log.ensureReady();
     console.log(`[persist] connected to TimescaleDB at ${config.host}`);
   } catch (err) {
-    console.error("[persist] init failed, will retry when messages arrive:", err);
+    console.error("[persist] init failed, will retry on the next message or query:", err);
   }
 }
 
@@ -160,7 +192,13 @@ export async function persistMessage(
   return log ? log.persist(stream, data, id) : SETTLED_UNSAVED;
 }
 
-/** Get postgres connection for historical queries; null until the schema exists. */
-export function getSql() {
-  return log?.isReady ? log.sql : null;
+/**
+ * Get the postgres connection for historical queries, or null if persistence is
+ * not configured. Sets up the schema if that failed at startup; throws if the
+ * database is still unreachable.
+ */
+export async function ensureSql(): Promise<Sql | null> {
+  if (!log) return null;
+  await log.ensureReady();
+  return log.sql;
 }

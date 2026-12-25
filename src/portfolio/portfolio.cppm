@@ -188,7 +188,8 @@ auto parse_date(string_view value, string_view column,
     }
 
     auto parse_part = [&](std::size_t offset, std::size_t length) {
-        int result = 0;
+        // Unsigned, so from_chars rejects a sign: "-001-01-01" is not a date.
+        unsigned result = 0;
         auto begin = value.data() + offset;
         auto end = begin + length;
         auto [ptr, ec] = std::from_chars(begin, end, result);
@@ -197,9 +198,8 @@ auto parse_date(string_view value, string_view column,
         }
         return result;
     };
-    auto date = std::chrono::year{parse_part(0, 4)} /
-                std::chrono::month{static_cast<unsigned>(parse_part(5, 2))} /
-                std::chrono::day{static_cast<unsigned>(parse_part(8, 2))};
+    auto date = std::chrono::year{static_cast<int>(parse_part(0, 4))} /
+                std::chrono::month{parse_part(5, 2)} / std::chrono::day{parse_part(8, 2)};
     if (!date.ok()) {
         fail();
     }

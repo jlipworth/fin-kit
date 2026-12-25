@@ -1,8 +1,8 @@
 """Unit tests for the LSEG adapter; no LSEG session or Redis server needed.
 
-Usage:
-    cd adapters/lseg
-    uv run python -m unittest test_ingest
+Usage (from the repository root):
+    uv run --no-project --with pandas --with redis \\
+        python -m unittest discover -s adapters/lseg -p "test_*.py"
 """
 
 import contextlib
@@ -30,11 +30,14 @@ import ingest
 class FakeRedis:
     """Records xadd calls, raising for the streams in `failing`."""
 
-    def __init__(self, failing=()):
+    def __init__(self, failing=(), reachable=True):
         self.failing = set(failing)
+        self.reachable = reachable
         self.added = {}
 
     def ping(self):
+        if not self.reachable:
+            raise redis.ConnectionError("down")
         return True
 
     def xadd(self, stream, fields, **_):
@@ -99,19 +102,28 @@ class IngestTest(unittest.TestCase):
         for df in (None, pd.DataFrame(), pd.DataFrame({"other": [1]})):
             self.assertEqual(ingest.publish_snapshot(FakeRedis(), df, 5), 0)
 
-    def run_main(self, r, responses):
-        """Run the main loop over the given get_data() results."""
-        client = mock.Mock()
-        client.get_data.side_effect = responses
+    def run_main(self, r, responses, args=()):
+        """Run the main loop over the given get_data() results.
+
+        Return the clients created and the arguments passed to redis.Redis().
+        """
+        get_data = mock.Mock(side_effect=responses)
+        clients = []
+
+        def new_client():
+            clients.append(mock.Mock(get_data=get_data))
+            return clients[-1]
+
         sleeps = [None] * (len(responses) - 1) + [KeyboardInterrupt]
         with (
-            mock.patch.object(ingest.redis, "Redis", return_value=r),
-            mock.patch.object(ingest, "LSEGDataClient", return_value=client),
+            mock.patch.object(ingest.redis, "Redis", return_value=r) as redis_class,
+            mock.patch.object(ingest, "LSEGDataClient", side_effect=new_client),
             mock.patch.object(ingest.time, "sleep", side_effect=sleeps),
-            mock.patch.object(sys, "argv", ["ingest.py"]),
+            mock.patch.object(sys, "argv", ["ingest.py", *args]),
         ):
             ingest.main()
-        self.assertEqual(client.get_data.call_count, len(responses))
+        self.assertEqual(get_data.call_count, len(responses))
+        return clients, redis_class.call_args.kwargs
 
     def test_heartbeat_follows_a_published_price(self):
         r = FakeRedis()
@@ -132,6 +144,45 @@ class IngestTest(unittest.TestCase):
         heartbeat_only = FakeRedis(failing=["heartbeat:lseg-adapter"])
         self.run_main(heartbeat_only, [frame(TY=(110.5, None))] * 3)
         self.assertIn("heartbeat error", self.stderr.getvalue())
+
+    def test_starts_while_redis_is_down(self):
+        r = FakeRedis(reachable=False)
+        self.run_main(r, [frame(TY=(110.5, None))])
+        self.assertIn("Redis unavailable", self.stderr.getvalue())
+        self.assertIn("market:futures:TY", r.added)
+
+    def test_redis_calls_time_out(self):
+        _, kwargs = self.run_main(FakeRedis(), [None])
+        self.assertEqual(kwargs["socket_connect_timeout"], 5)
+        self.assertEqual(kwargs["socket_timeout"], 5)
+
+    def test_interval_must_be_positive(self):
+        for bad in ("0", "-1", "nan", "inf", "soon"):
+            with self.subTest(interval=bad), self.assertRaises(SystemExit):
+                self.run_main(FakeRedis(), [None], [f"--interval={bad}"])
+        self.run_main(FakeRedis(), [None], ["--interval=0.5"])
+
+    def test_replaces_client_after_consecutive_fetch_failures(self):
+        r = FakeRedis()
+        failures = [OSError("session closed")] * ingest.MAX_FETCH_FAILURES
+        clients, _ = self.run_main(r, [*failures, frame(TY=(110.5, None))])
+        self.assertEqual(len(clients), 2)
+        clients[0]._session.close_session.assert_called_once_with()
+        clients[1]._session.close_session.assert_not_called()
+        self.assertIn("market:futures:TY", r.added)
+
+    def test_keeps_client_when_failures_are_not_consecutive(self):
+        failures = [OSError("x")] * (ingest.MAX_FETCH_FAILURES - 1)
+        # An empty response is still a successful fetch
+        clients, _ = self.run_main(
+            FakeRedis(), [*failures, pd.DataFrame(), *failures, None]
+        )
+        self.assertEqual(len(clients), 1)
+
+    def test_keeps_replacing_client_during_a_long_outage(self):
+        failures = [OSError("x")] * (2 * ingest.MAX_FETCH_FAILURES + 1)
+        clients, _ = self.run_main(FakeRedis(), failures)
+        self.assertEqual(len(clients), 3)
 
 
 if __name__ == "__main__":

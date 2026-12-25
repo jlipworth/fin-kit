@@ -38,7 +38,13 @@ function InstrumentPanel({ code, label, latest, connected }: InstrumentPanelProp
   );
 
   return (
-    <TreasuryChart label={label} latest={latest} history={history} dimmed={!connected} />
+    <TreasuryChart
+      label={label}
+      latest={latest}
+      history={history}
+      historySettled={!historyQuery.isPending}
+      dimmed={!connected}
+    />
   );
 }
 
