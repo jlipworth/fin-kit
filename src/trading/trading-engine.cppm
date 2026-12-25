@@ -37,18 +37,37 @@ class IFillModel {
 public:
     virtual ~IFillModel() = default;
 
-    /// Simulate a fill given order and market data
+    /// Simulate a fill given order and market data. The returned price is final:
+    /// it includes slippage and the bid/ask half-spread, and honours the order's
+    /// limit after both. Only the model knows which bar prices were attainable,
+    /// so callers must not adjust the price afterwards.
     [[nodiscard]] virtual auto simulate_fill(const Order& order, const BarEvent& bar,
-                                             double slippage_bps) -> optional<Fill> = 0;
+                                             double slippage_bps,
+                                             double half_spread_bps = 0.0) -> optional<Fill> = 0;
 };
 
-/// Whether a stop-family order's trigger has been touched by this bar.
+/// `price` moved against the trader by `bps`: up for a buy, down for a sell.
+[[nodiscard]] auto adverse_price(double price, OrderSide side, double bps) -> double {
+    const double adjustment = price * bps / 10000.0;
+    return side == OrderSide::Buy ? price + adjustment : price - adjustment;
+}
+
+/// Whether the order type waits for a stop trigger before it can trade.
+[[nodiscard]] auto is_stop_type(OrderType type) -> bool {
+    return type == OrderType::Stop || type == OrderType::StopLimit;
+}
+
+/// Whether a stop-family order's trigger has been touched, by this bar or an
+/// earlier one (Order::stop_triggered).
 /// Buy stops arm when the market trades up to the stop (bar.high >= stop);
 /// sell stops arm when it trades down to it (bar.low <= stop). Orders without
 /// a stop price degrade to their base (market/limit) behavior.
 [[nodiscard]] auto stop_triggered(const Order& order, const BarEvent& bar) -> bool {
-    if (order.type != OrderType::Stop && order.type != OrderType::StopLimit) {
+    if (!is_stop_type(order.type)) {
         return true; // not a stop-family order
+    }
+    if (order.stop_triggered) {
+        return true; // triggered on an earlier bar: a trigger is never undone
     }
     if (!order.stop_price) {
         return true; // no trigger configured: degrade to the base type
@@ -63,11 +82,12 @@ public:
     return type == OrderType::Limit || type == OrderType::StopLimit || type == OrderType::LOC;
 }
 
-/// Fill at bar close price
+/// Fill at bar close price. The close is the only price this model trades at, so
+/// a limit order fills only if the close, after slippage and spread, is within it.
 class CloseFillModel : public IFillModel {
 public:
-    [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar,
-                                     double slippage_bps) -> optional<Fill> override {
+    [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar, double slippage_bps,
+                                     double half_spread_bps = 0.0) -> optional<Fill> override {
         // Skip if symbol doesn't match
         if (order.symbol != bar.symbol) {
             return std::nullopt;
@@ -78,15 +98,8 @@ public:
             return std::nullopt;
         }
 
-        double fill_price = bar.close;
-
-        // Apply slippage (adverse to trader)
-        double slippage = fill_price * slippage_bps / 10000.0;
-        if (order.side == OrderSide::Buy) {
-            fill_price += slippage;
-        } else {
-            fill_price -= slippage;
-        }
+        const double fill_price = adverse_price(adverse_price(bar.close, order.side, slippage_bps),
+                                                order.side, half_spread_bps);
 
         // Check limit-constrained orders (Limit, triggered StopLimit, LOC)
         if (has_limit_semantics(order.type) && order.limit_price) {
@@ -118,10 +131,14 @@ public:
 ///  - Stop / StopLimit: the open if the bar gapped through the stop, else the
 ///    stop itself (filling an intra-bar trigger at the open would be look-ahead)
 ///  - MOC / LOC: the bar close
+///
+/// Bar prices are mids: a limit is reached once the price plus (buy) or minus
+/// (sell) the half-spread is within it. Slippage affects the fill price but never
+/// pushes a limit order that was reached through its limit.
 class NextBarOpenFillModel : public IFillModel {
 public:
-    [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar,
-                                     double slippage_bps) -> optional<Fill> override {
+    [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar, double slippage_bps,
+                                     double half_spread_bps = 0.0) -> optional<Fill> override {
         if (order.symbol != bar.symbol) {
             return std::nullopt;
         }
@@ -133,9 +150,9 @@ public:
 
         const bool is_buy = order.side == OrderSide::Buy;
         const bool on_close = order.type == OrderType::MOC || order.type == OrderType::LOC;
+        // A stop triggered on an earlier bar has been live since this bar's open.
         const bool has_stop =
-            (order.type == OrderType::Stop || order.type == OrderType::StopLimit) &&
-            order.stop_price.has_value();
+            is_stop_type(order.type) && order.stop_price.has_value() && !order.stop_triggered;
 
         double base_price = bar.open;
         if (on_close) {
@@ -145,13 +162,17 @@ public:
                                 : std::min(bar.open, *order.stop_price);
         }
 
-        const double slippage = base_price * slippage_bps / 10000.0;
-        double fill_price = is_buy ? base_price + slippage : base_price - slippage;
+        double fill_price = adverse_price(adverse_price(base_price, order.side, slippage_bps),
+                                          order.side, half_spread_bps);
 
         if (has_limit_semantics(order.type) && order.limit_price) {
             const double limit = *order.limit_price;
             auto through_limit = [&](double price) {
                 return is_buy ? price > limit : price < limit;
+            };
+            // The side of the quote this order would trade against.
+            auto quote = [&](double mid) {
+                return adverse_price(mid, order.side, half_spread_bps);
             };
             if (on_close) {
                 // Trades only at the close: no intra-bar price can rescue it.
@@ -159,7 +180,7 @@ public:
                     return std::nullopt;
                 }
             } else {
-                if (through_limit(base_price)) {
+                if (through_limit(quote(base_price))) {
                     // Not marketable when it went live; was the limit reached
                     // later in the bar? The bar's extreme proves that only if
                     // the order was live from the open. For an intra-bar stop
@@ -169,7 +190,7 @@ public:
                         has_stop &&
                         (is_buy ? bar.open < *order.stop_price : bar.open > *order.stop_price);
                     const double extreme = is_buy ? bar.low : bar.high;
-                    if (through_limit(triggered_intrabar ? bar.close : extreme)) {
+                    if (through_limit(quote(triggered_intrabar ? bar.close : extreme))) {
                         return std::nullopt;
                     }
                 }
@@ -254,12 +275,14 @@ public:
         new_order.avg_fill_price = 0.0;
         new_order.rejection_reason = std::nullopt;
         new_order.day_order_date = std::nullopt;
+        new_order.stop_triggered = false;
 
         // Validate quantity: a non-positive (or NaN) quantity would produce a
-        // zero-share "fill" with avg_fill_price = 0/0 downstream.
-        if (!(new_order.quantity > 0.0)) {
+        // zero-share "fill" with avg_fill_price = 0/0 downstream, an infinite
+        // one an infinite position.
+        if (!is_valid_quantity(new_order.quantity)) {
             new_order.status = OrderStatus::Rejected;
-            new_order.rejection_reason = "order quantity must be positive";
+            new_order.rejection_reason = "order quantity must be positive and finite";
         } else {
             new_order.status = OrderStatus::Working;
             working_by_symbol_[new_order.symbol].push_back(new_order.id);
@@ -292,7 +315,7 @@ public:
         }
 
         if (new_qty) {
-            if (!(*new_qty > 0.0)) {
+            if (!is_valid_quantity(*new_qty)) {
                 return false; // same validation as submit_order
             }
             if (*new_qty < order->filled_quantity - 1e-10) {
@@ -344,11 +367,33 @@ public:
         return find_order(id) != nullptr ? fills_by_order_[id.id - 1] : vector<Fill>{};
     }
 
+    /// Call `visit(order)` for every open order, without copying any. Orders of
+    /// one symbol come in submission order; symbols come in no particular order.
+    /// `visit` must not submit or cancel.
+    template <typename Visitor> void visit_open_orders(Visitor&& visit) const {
+        for (const auto& [symbol, bucket] : working_by_symbol_) {
+            for (const auto& id : bucket) {
+                visit(orders_[id.id - 1]);
+            }
+        }
+    }
+
+    /// visit_open_orders() restricted to one symbol.
+    template <typename Visitor>
+    void visit_open_orders(const string& symbol, Visitor&& visit) const {
+        if (auto it = working_by_symbol_.find(symbol); it != working_by_symbol_.end()) {
+            for (const auto& id : it->second) {
+                visit(orders_[id.id - 1]);
+            }
+        }
+    }
+
     /// Drop all orders, fills and ids; configuration and fill model are kept.
     void reset() {
         next_order_id_ = 1;
         next_fill_id_ = 1;
         current_time_ = Timestamp{};
+        current_day_.reset();
         orders_.clear();
         working_by_symbol_.clear();
         fills_by_order_.clear();
@@ -360,7 +405,7 @@ public:
     }
 
     void on_bar(const BarEvent& bar) override {
-        current_time_ = bar.timestamp;
+        set_time(bar.timestamp);
 
         // Only this symbol's working orders can trade on (or have their
         // time-in-force consumed by) this bar.
@@ -377,47 +422,19 @@ public:
 
             // Day orders live for the bars of ONE calendar date — the first
             // date on which they are eligible to trade (for daily-bar feeds,
-            // an order submitted intraday works the next session). A bar on a
-            // later date expires them unfilled.
-            if (order.tif == TimeInForce::Day) {
-                if (!order.day_order_date) {
-                    order.day_order_date = bar_date;
-                } else if (bar_date > *order.day_order_date) {
-                    order.status = OrderStatus::Cancelled;
-                    order.rejection_reason = "Day order expired";
-                    any_closed = true;
-                    continue;
-                }
+            // an order submitted intraday works the next session). set_time()
+            // expires them once the clock reaches a later date.
+            if (order.tif == TimeInForce::Day && !order.day_order_date) {
+                order.day_order_date = bar_date;
             }
 
-            auto fill_opt = fill_model_->simulate_fill(order, bar, config_.default_slippage_bps);
+            auto fill_opt = fill_model_->simulate_fill(order, bar, config_.default_slippage_bps,
+                                                       std::max(config_.half_spread_bps, 0.0));
 
-            // Apply bid/ask half-spread as an additional adverse price adjustment
-            // (buys pay mid + half-spread, sells receive mid - half-spread).
-            if (fill_opt && config_.half_spread_bps > 0.0) {
-                Fill& fill = *fill_opt;
-                double raw_price = fill.price; // model price, pre-spread
-                double spread_adj = fill.price * config_.half_spread_bps / 10000.0;
-                fill.price += (order.side == OrderSide::Buy) ? spread_adj : -spread_adj;
-
-                // A spread-adjusted price may no longer satisfy the order's limit.
-                if (has_limit_semantics(order.type) && order.limit_price) {
-                    if ((order.side == OrderSide::Buy && fill.price > *order.limit_price) ||
-                        (order.side == OrderSide::Sell && fill.price < *order.limit_price)) {
-                        if (raw_price == *order.limit_price) {
-                            // The fill model clamped a marketable limit order to its
-                            // limit (market traded through it intra-bar): a resting
-                            // limit would fill at the limit, so cap rather than
-                            // discard — discarding would starve the order forever.
-                            fill.price = *order.limit_price;
-                        } else {
-                            // Single-price fill (e.g. close model): the spread-adjusted
-                            // quote is through the limit, so no fill this bar; the
-                            // order stays Working (may fill on a later bar).
-                            fill_opt = std::nullopt;
-                        }
-                    }
-                }
+            // Latch only after the model has run: it prices a trigger on this bar
+            // differently from one on an earlier bar.
+            if (is_stop_type(order.type) && stop_triggered(order, bar)) {
+                order.stop_triggered = true;
             }
 
             // Fill-or-Kill is all-or-none: discard a fill that would not
@@ -467,7 +484,15 @@ public:
         }
     }
 
-    void set_time(Timestamp ts) override { current_time_ = ts; }
+    /// Advance the clock. Entering a new UTC day expires the Day orders of every
+    /// earlier session, whether or not their own symbol trades on the new day.
+    void set_time(Timestamp ts) override {
+        current_time_ = ts;
+        if (const int day = utc_day_number(ts); current_day_ != day) {
+            current_day_ = day;
+            expire_day_orders(day);
+        }
+    }
 
     [[nodiscard]] auto get_pending_fills() -> vector<Fill> override {
         vector<Fill> result = std::move(pending_fills_);
@@ -478,6 +503,25 @@ public:
 private:
     [[nodiscard]] static auto is_live(const Order& order) -> bool {
         return order.status == OrderStatus::Working || order.status == OrderStatus::PartialFill;
+    }
+
+    [[nodiscard]] static auto is_valid_quantity(double quantity) -> bool {
+        return std::isfinite(quantity) && quantity > 0.0;
+    }
+
+    void expire_day_orders(int today) {
+        for (auto& [symbol, bucket] : working_by_symbol_) {
+            std::erase_if(bucket, [&](OrderId id) {
+                Order& order = orders_[id.id - 1];
+                if (order.tif != TimeInForce::Day || !order.day_order_date ||
+                    *order.day_order_date >= today) {
+                    return false;
+                }
+                order.status = OrderStatus::Cancelled;
+                order.rejection_reason = "Day order expired";
+                return true;
+            });
+        }
     }
 
     [[nodiscard]] auto find_order(OrderId id) -> Order* {
@@ -514,6 +558,7 @@ private:
     uint64_t next_order_id_{1};
     uint64_t next_fill_id_{1};
     Timestamp current_time_;
+    optional<int> current_day_; // UTC day of current_time_ (nullopt = clock never set)
 
     // Order ids are dense and start at 1, so id - 1 indexes both vectors.
     vector<Order> orders_;

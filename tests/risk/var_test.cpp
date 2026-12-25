@@ -279,4 +279,44 @@ TEST(RiskTest, HistoricalVarMatchesFullSort) {
     }
 }
 
+// ============================================================================
+// Matrices that are not covariances
+// ============================================================================
+
+TEST(RiskTest, VarRejectsAsymmetricCovariance) {
+    const std::vector<double> w = {100.0, 200.0};
+    auto cov = make_fixture_cov();
+    cov.matrix[0][1] = 1.001e-4;
+    for (const auto& r : {parametric_var(w, cov), monte_carlo_var(w, cov)}) {
+        EXPECT_FALSE(r.success);
+        EXPECT_NE(r.error_message.find("symmetric"), std::string::npos);
+    }
+    // Rounding is not asymmetry, including around a zero covariance.
+    cov.matrix[0][1] = 1e-4 * (1.0 + 1e-14);
+    EXPECT_TRUE(parametric_var(w, cov).success);
+    EXPECT_TRUE(monte_carlo_var(w, cov).success);
+    cov.matrix[0][1] = 1e-20;
+    cov.matrix[1][0] = -1e-20;
+    EXPECT_TRUE(parametric_var(w, cov).success);
+}
+
+TEST(RiskTest, ParametricVarRejectsNegativeVariance) {
+    CovarianceMatrix cov{.matrix = {{1e-4, 2e-4}, {2e-4, 1e-4}}, // correlation 2
+                         .symbols = {"A", "B"},
+                         .observations = 250,
+                         .lookback_days = std::nullopt};
+    // Variance -200 * 1e-4: used to be reported as a riskless book.
+    auto r = parametric_var(std::vector<double>{100.0, -100.0}, cov);
+    EXPECT_FALSE(r.success);
+    EXPECT_NE(r.error_message.find("semi-definite"), std::string::npos);
+
+    // A perfect hedge may round to slightly below zero and is riskless.
+    for (double vol : {0.01, 0.013, 0.017, 0.021, 0.033}) {
+        cov.matrix = {{0.0004, 0.02 * vol}, {0.02 * vol, vol * vol}};
+        r = parametric_var(std::vector<double>{1e6 * vol, -1e6 * 0.02}, cov);
+        ASSERT_TRUE(r.success) << vol << ": " << r.error_message;
+        EXPECT_NEAR(r.var, 0.0, 1e-2) << vol;
+    }
+}
+
 } // namespace

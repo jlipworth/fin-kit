@@ -330,8 +330,7 @@ public:
     [[nodiscard]] auto net_exposure(const IFXRateProvider& fx) const -> double {
         double total = 0.0;
         for (const auto& [symbol, pos] : positions_) {
-            double signed_notional = pos.quantity * pos.market_price;
-            total += fx.convert(signed_notional, pos.currency, base_currency_);
+            total += fx.convert(market_value(pos), pos.currency, base_currency_);
         }
         return std::abs(total);
     }
@@ -357,8 +356,9 @@ private:
     /// accumulated floating-point drift at negligible amortized cost.
     static constexpr int RESUM_INTERVAL = 4096;
 
+    /// A closed position is worth 0 even if its symbol's last mark is NaN.
     [[nodiscard]] static auto market_value(const Position& pos) -> double {
-        return pos.quantity * pos.market_price;
+        return pos.quantity == 0.0 ? 0.0 : pos.quantity * pos.market_price;
     }
 
     /// Apply a change that has already been made to a position in `ccy`.

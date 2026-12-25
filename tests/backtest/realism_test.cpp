@@ -599,4 +599,70 @@ TEST(RealismTest, DelistingsProcessedInDateOrder) {
     EXPECT_EQ(result.delisting_events[2].timestamp, make_timestamp(2024, 1, 10));
 }
 
+// ============================================================================
+// Day roll: delistings and Day-order expiry precede on_trading_day_start
+// ============================================================================
+
+class DayStartStrategy : public IStrategy {
+public:
+    struct Seen {
+        int day;
+        double held;
+        size_t open_orders;
+    };
+    [[nodiscard]] auto name() const -> std::string override { return "DayStart"; }
+    [[nodiscard]] auto id() const -> std::string override { return "day_start"; }
+    void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
+        if (!std::exchange(started_, true)) {
+            ctx.submit_order(make_market_order("AAA", OrderSide::Buy, 100.0));
+            ctx.submit_order(make_limit_order("BBB", OrderSide::Buy, 1.0, 1.0)); // Day, no fill
+        }
+        bar_days.push_back(ctx.current_date.dayOfMonth());
+        (void)bar;
+    }
+    void on_trading_day_start(const ql::Date& date, StrategyContext& ctx) override {
+        const auto pos = ctx.portfolio.position("AAA");
+        seen.push_back(
+            {date.dayOfMonth(), pos ? pos->quantity : 0.0, ctx.get_open_orders().size()});
+    }
+    std::vector<Seen> seen;
+    std::vector<int> bar_days;
+
+private:
+    bool started_{false};
+};
+
+TEST(RealismTest, TradingDayStartSeesDelistingsAndExpiredOrders) {
+    auto config = base_config();
+    config.start_date = ql::Date(5, ql::January, 2024);
+    config.listing_windows["AAA"].delisted_at = make_timestamp(2024, 1, 8);
+    config.listing_windows["IPO"].listed_from = make_timestamp(2024, 1, 10, 12);
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    feed->add_bar(make_bar("AAA", 2024, 1, 5, 50, 50, 50, 50));
+    feed->add_bar(make_bar("AAA", 2024, 1, 6, 50, 50, 50, 50));
+    feed->add_bar(make_bar("BBB", 2024, 1, 6, 9, 9, 9, 9));
+    feed->add_bar(make_bar("CCC", 2024, 1, 8, 9, 9, 9, 9));  // AAA delists; no BBB bar
+    feed->add_bar(make_bar("IPO", 2024, 1, 9, 9, 9, 9, 9));  // not listed: no trading day
+    feed->add_bar(make_bar("IPO", 2024, 1, 10, 9, 9, 9, 9)); // still not listed...
+    auto listed = make_bar("IPO", 2024, 1, 10, 9, 9, 9, 9);
+    listed.timestamp = make_timestamp(2024, 1, 10, 13); // ...but later that day it is
+    feed->add_bar(listed);
+    BacktestEngine engine(config);
+    engine.set_data_feed(std::move(feed));
+    auto owned = std::make_unique<DayStartStrategy>();
+    auto* strategy = owned.get();
+    engine.add_strategy(std::move(owned));
+    auto result = engine.run();
+
+    ASSERT_EQ(strategy->seen.size(), 3u);
+    EXPECT_EQ(strategy->seen[0].day, 6);
+    EXPECT_EQ(strategy->seen[0].open_orders, 2u);
+    EXPECT_EQ(strategy->seen[1].day, 8);
+    EXPECT_DOUBLE_EQ(strategy->seen[1].held, 0.0); // was still 100 here
+    EXPECT_EQ(strategy->seen[1].open_orders, 0u);  // BBB's Day order ended on 6 Jan
+    EXPECT_EQ(strategy->seen[2].day, 10);          // once, with the first tradeable bar
+    EXPECT_EQ(result.inactive_symbol_bars_dropped, 2);
+    EXPECT_EQ(result.delisting_events.size(), 1u);
+}
+
 } // namespace

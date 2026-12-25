@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ql/quantlib.hpp>
@@ -384,8 +385,8 @@ TEST(TradingTest, CommissionComponentsAreSummed) {
 class ChunkFillModel : public IFillModel {
 public:
     explicit ChunkFillModel(double chunk) : chunk_(chunk) {}
-    auto simulate_fill(const Order& order, const BarEvent& bar,
-                       double /*slip*/) -> std::optional<Fill> override {
+    auto simulate_fill(const Order& order, const BarEvent& bar, double /*slippage_bps*/,
+                       double /*half_spread_bps*/) -> std::optional<Fill> override {
         double remaining = order.quantity - order.filled_quantity;
         if (remaining < 1e-9)
             return std::nullopt;
@@ -1003,6 +1004,161 @@ TEST(TradingTest, DayOrderExpiryUsesUtcDate) {
     const OrderId again = eng.submit_order(*eng.get_order(id));
     eng.on_bar(bar_at(make_timestamp(2024, 1, 4)));
     EXPECT_EQ(eng.get_order(again)->status, OrderStatus::Working);
+}
+
+// ============================================================================
+// Half-spread: attainability is judged on the quote, so fills are monotonic
+// ============================================================================
+
+// A bar that is cheaper for a buyer (dearer for a seller) must never miss a fill
+// that a worse bar gets. The spread used to be applied after the model had
+// decided, with a cap that only recognised prices exactly at the limit.
+TEST(TradingTest, HalfSpreadLimitFillsAreMonotonicInPrice) {
+    CloseFillModel close;
+    NextBarOpenFillModel open;
+    for (IFillModel* model : {static_cast<IFillModel*>(&close), static_cast<IFillModel*>(&open)}) {
+        for (OrderSide side : {OrderSide::Buy, OrderSide::Sell}) {
+            const double sign = side == OrderSide::Buy ? 1.0 : -1.0;
+            const auto order = make_order(OrderType::Limit, side, std::nullopt, 100.0);
+            bool filled_before = false;
+            int fills = 0;
+            // Flat bars from 1.00 beyond the limit to 1.00 within it.
+            for (int cents = 100; cents >= -100; --cents) {
+                const double px = 100.0 + sign * cents / 100.0;
+                const auto fill = model->simulate_fill(
+                    order, make_bar("SPY", 2024, 1, 2, px, px, px, px), 0.0, 20.0);
+                EXPECT_TRUE(fill.has_value() || !filled_before) << "missed the better price " << px;
+                filled_before = fill.has_value();
+                if (fill) {
+                    ++fills;
+                    EXPECT_LE(sign * fill->price, sign * 100.0); // never through the limit
+                }
+            }
+            // 20 bps of ~100 is 20 cents: fills from 20 cents within the limit.
+            EXPECT_NEAR(fills, 81, 1);
+        }
+    }
+}
+
+TEST(TradingTest, CloseModelRejectsSpreadAdjustedCloseBeyondLimit) {
+    for (OrderType type : {OrderType::Limit, OrderType::LOC}) {
+        BacktestExecutionEngine eng{
+            BacktestExecutionConfig{.default_slippage_bps = 0.0, .half_spread_bps = 20.0}};
+        const OrderId id = eng.submit_order(make_order(type, OrderSide::Buy, std::nullopt, 100.0));
+        // Closing exactly at the limit: the ask is 100.20.
+        eng.on_bar(make_bar("SPY", 2024, 1, 2, 100, 100, 100, 100));
+        EXPECT_TRUE(eng.get_pending_fills().empty());
+        EXPECT_EQ(eng.get_order(id)->status, OrderStatus::Working);
+        eng.on_bar(make_bar("SPY", 2024, 1, 3, 99, 99, 99, 99));
+        auto fills = eng.get_pending_fills();
+        ASSERT_EQ(fills.size(), 1u);
+        EXPECT_DOUBLE_EQ(fills[0].price, 99.0 * 1.002);
+    }
+}
+
+TEST(TradingTest, NextBarOpenLimitAttainabilityUsesQuotes) {
+    NextBarOpenFillModel m;
+    const auto buy = make_order(OrderType::Limit, OrderSide::Buy, std::nullopt, 100.0);
+    // Open within the limit but its ask is not; the low's ask is.
+    auto f = m.simulate_fill(buy, make_bar("SPY", 2024, 1, 2, 99.9, 101, 99.5, 101), 0.0, 20.0);
+    ASSERT_TRUE(f.has_value());
+    EXPECT_DOUBLE_EQ(f->price, 100.0);
+    // The low trades below the limit, but the ask never gets there.
+    EXPECT_FALSE(m.simulate_fill(buy, make_bar("SPY", 2024, 1, 2, 101, 102, 99.9, 101), 0.0, 20.0));
+    // Marketable at the open: pays the ask.
+    f = m.simulate_fill(buy, make_bar("SPY", 2024, 1, 2, 99, 101, 98, 101), 0.0, 20.0);
+    ASSERT_TRUE(f.has_value());
+    EXPECT_DOUBLE_EQ(f->price, 99.0 * 1.002);
+
+    const auto sell = make_order(OrderType::Limit, OrderSide::Sell, std::nullopt, 100.0);
+    EXPECT_FALSE(m.simulate_fill(sell, make_bar("SPY", 2024, 1, 2, 99, 100.1, 98, 99), 0.0, 20.0));
+    f = m.simulate_fill(sell, make_bar("SPY", 2024, 1, 2, 99, 100.5, 98, 99), 0.0, 20.0);
+    ASSERT_TRUE(f.has_value());
+    EXPECT_DOUBLE_EQ(f->price, 100.0);
+
+    // On-close and intra-bar-triggered orders are judged on the close's quote.
+    const auto loc = make_order(OrderType::LOC, OrderSide::Buy, std::nullopt, 100.0);
+    EXPECT_FALSE(m.simulate_fill(loc, make_bar("SPY", 2024, 1, 2, 99, 101, 98, 99.9), 0.0, 20.0));
+    const auto stop_limit = make_order(OrderType::StopLimit, OrderSide::Buy, 105.0, 100.0);
+    EXPECT_FALSE(
+        m.simulate_fill(stop_limit, make_bar("SPY", 2024, 1, 2, 101, 106, 98, 99.9), 0.0, 20.0));
+    EXPECT_TRUE(
+        m.simulate_fill(stop_limit, make_bar("SPY", 2024, 1, 2, 101, 106, 98, 99.5), 0.0, 20.0));
+}
+
+// ============================================================================
+// Stop triggers are latched
+// ============================================================================
+
+TEST(TradingTest, TriggeredStopLimitStaysTriggeredAcrossBars) {
+    for (bool next_open : {false, true}) {
+        BacktestExecutionEngine eng{BacktestExecutionConfig{.default_slippage_bps = 0.0}};
+        if (next_open) {
+            eng.set_fill_model(std::make_unique<NextBarOpenFillModel>());
+        }
+        const OrderId id =
+            eng.submit_order(make_order(OrderType::StopLimit, OrderSide::Buy, 105.0, 95.0));
+        eng.on_bar(make_bar("SPY", 2024, 1, 2, 100, 101, 94, 94)); // in the limit, no trigger
+        EXPECT_TRUE(eng.get_pending_fills().empty());
+        EXPECT_FALSE(eng.get_order(id)->stop_triggered);
+        eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 106, 99, 104)); // trigger, not the limit
+        EXPECT_TRUE(eng.get_pending_fills().empty());
+        EXPECT_TRUE(eng.get_order(id)->stop_triggered);
+        // Never back at the stop, but the order is a live limit order by now.
+        eng.on_bar(make_bar("SPY", 2024, 1, 4, 94, 96, 92, 93));
+        auto fills = eng.get_pending_fills();
+        ASSERT_EQ(fills.size(), 1u);
+        EXPECT_DOUBLE_EQ(fills[0].price, next_open ? 94.0 : 93.0);
+
+        // As a template the order waits for its trigger again.
+        const OrderId again = eng.submit_order(*eng.get_order(id));
+        EXPECT_FALSE(eng.get_order(again)->stop_triggered);
+    }
+}
+
+// ============================================================================
+// Non-finite quantities
+// ============================================================================
+
+TEST(TradingTest, NonFiniteQuantityRejectedOnSubmitAndModify) {
+    BacktestExecutionEngine eng;
+    const OrderId good = eng.submit_order(make_market_order("SPY", OrderSide::Buy, 10.0));
+    for (double bad :
+         {std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        const OrderId id = eng.submit_order(make_market_order("SPY", OrderSide::Buy, bad));
+        EXPECT_EQ(eng.get_order(id)->status, OrderStatus::Rejected);
+        EXPECT_FALSE(eng.modify_order(good, bad, std::nullopt));
+    }
+    EXPECT_DOUBLE_EQ(eng.get_order(good)->quantity, 10.0);
+    EXPECT_EQ(eng.get_open_orders().size(), 1u);
+}
+
+// ============================================================================
+// Day orders expire on the clock, not on their own symbol's next bar
+// ============================================================================
+
+TEST(TradingTest, DayOrdersExpireAcrossSymbolsOnDayRoll) {
+    BacktestExecutionEngine eng{BacktestExecutionConfig{.default_slippage_bps = 0.0}};
+    const OrderId seen = eng.submit_order(make_limit_order("AAA", OrderSide::Buy, 1.0, 90.0));
+    const OrderId waiting = eng.submit_order(make_limit_order("BBB", OrderSide::Buy, 1.0, 90.0));
+    auto gtc_order = make_limit_order("AAA", OrderSide::Buy, 1.0, 90.0);
+    gtc_order.tif = TimeInForce::GTC;
+    const OrderId gtc = eng.submit_order(gtc_order);
+    eng.on_bar(make_bar("AAA", 2024, 1, 2, 100, 100, 100, 100));
+
+    // AAA has no bar on 3 Jan; its Day order is over all the same.
+    eng.on_bar(make_bar("CCC", 2024, 1, 3, 100, 100, 100, 100));
+    EXPECT_EQ(eng.get_order(seen)->status, OrderStatus::Cancelled);
+    EXPECT_EQ(eng.get_order(seen)->rejection_reason.value_or(""), "Day order expired");
+    EXPECT_EQ(eng.get_order(gtc)->status, OrderStatus::Working);
+    // BBB has not had a session yet, so its order is still waiting for one.
+    EXPECT_EQ(eng.get_order(waiting)->status, OrderStatus::Working);
+    EXPECT_EQ(eng.get_open_orders().size(), 2u);
+
+    eng.on_bar(make_bar("BBB", 2024, 1, 4, 100, 100, 100, 100));
+    EXPECT_EQ(eng.get_order(waiting)->status, OrderStatus::Working);
+    eng.set_time(make_timestamp(2024, 1, 5)); // the clock alone is enough
+    EXPECT_EQ(eng.get_order(waiting)->status, OrderStatus::Cancelled);
 }
 
 } // namespace

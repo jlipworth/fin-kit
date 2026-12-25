@@ -175,7 +175,31 @@ namespace finkit::risk::detail {
     return std::all_of(values.begin(), values.end(), [](double v) { return std::isfinite(v); });
 }
 
-/// Empty string = valid: n finite exposures against a finite n x n covariance.
+/// Largest |S_ij - S_ji| accepted as rounding, relative to the covariance scale
+/// sqrt(S_ii S_jj) of the pair (or to the entries themselves, if larger).
+constexpr double SYMMETRY_TOLERANCE = 1e-9;
+
+/// Negative portfolio variance accepted as rounding, relative to the sum of the
+/// absolute values of the terms it is made of.
+constexpr double NEGATIVE_VARIANCE_TOLERANCE = 1e-10;
+
+/// Whether a square, finite matrix is symmetric up to rounding.
+[[nodiscard]] auto is_symmetric(const vector<vector<double>>& m) -> bool {
+    for (size_t i = 0; i < m.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            const double scale =
+                std::max({std::abs(m[i][j]), std::abs(m[j][i]),
+                          std::sqrt(std::abs(m[i][i])) * std::sqrt(std::abs(m[j][j]))});
+            if (std::abs(m[i][j] - m[j][i]) > SYMMETRY_TOLERANCE * scale) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// Empty string = valid: n finite exposures against a finite, symmetric n x n
+/// covariance.
 [[nodiscard]] auto validate_book(span<const double> exposures,
                                  const CovarianceMatrix& cov) -> string {
     const auto n = exposures.size();
@@ -192,6 +216,9 @@ namespace finkit::risk::detail {
         if (!all_finite(row)) {
             return "covariance matrix must be finite";
         }
+    }
+    if (!is_symmetric(cov.matrix)) {
+        return "covariance matrix must be symmetric";
     }
     return {};
 }
@@ -275,7 +302,8 @@ export namespace finkit::risk {
 /// @param exposures Signed currency exposure per asset (e.g. quantity * price in base ccy),
 ///                  ordered to match cov.symbols.
 /// @param cov       Per-period *return* covariance (from finkit::stats::calculate_covariance_matrix
-///                  or calculate_ewma_covariance).
+///                  or calculate_ewma_covariance). Must be symmetric. An indefinite matrix
+///                  is detected only when it gives this book a negative variance.
 [[nodiscard]] auto parametric_var(span<const double> exposures, const CovarianceMatrix& cov,
                                   const VaRConfig& config = {}) -> VaRResult {
     VaRResult result;
@@ -294,12 +322,20 @@ export namespace finkit::risk {
     const auto n = static_cast<Eigen::Index>(exposures.size());
 
     const Eigen::Map<const Eigen::VectorXd> w(exposures.data(), n);
-    double var_p = w.dot(detail::to_eigen(cov) * w);
+    const Eigen::MatrixXd s = detail::to_eigen(cov);
+    double var_p = w.dot(s * w);
     if (!std::isfinite(var_p)) {
         result.error_message = "portfolio variance overflowed";
         return result;
     }
     if (var_p < 0.0) {
+        // A hedged book can round to just below zero. Anything more means the
+        // matrix is not a covariance, and zero risk would be the wrong answer.
+        const double magnitude = w.cwiseAbs().dot(s.cwiseAbs() * w.cwiseAbs());
+        if (var_p < -detail::NEGATIVE_VARIANCE_TOLERANCE * magnitude) {
+            result.error_message = "covariance matrix not positive semi-definite";
+            return result;
+        }
         var_p = 0.0;
     }
     double sigma = std::sqrt(var_p);

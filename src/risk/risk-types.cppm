@@ -74,7 +74,9 @@ struct RiskActionEvent {
 // ============================================================================
 
 /// Per-symbol position limits. Orders that shrink a position without crossing
-/// zero are never blocked by these.
+/// zero are never blocked by these. An order that crosses zero opens a new
+/// position on the other side, which must be within the limits even if it is
+/// smaller than the old one.
 struct PositionLimits {
     double max_quantity{0};            // Max shares/contracts (0 = unlimited); orders are reduced
     double max_notional{0};            // Max value in portfolio base ccy (0 = unlimited)
@@ -82,8 +84,12 @@ struct PositionLimits {
 };
 
 /// Portfolio-level exposure limits, in portfolio base currency (0 = unlimited).
-/// An order is rejected when it would leave a measure above its limit AND makes
-/// that measure worse.
+/// Orders that shrink a position without crossing zero are never blocked by these.
+/// Any other order is rejected when it would leave gross exposure or leverage above
+/// its limit, or when it would leave a directional measure (net, long, short) above
+/// its limit AND makes that measure worse. An order that crosses zero counts as
+/// closing the old position and opening a new one: it worsens net exposure if
+/// either the order as a whole or the opening leg alone does.
 struct PortfolioLimits {
     double max_gross_exposure{0}; // Sum of absolute notionals
     double max_net_exposure{0};   // |Long - Short|

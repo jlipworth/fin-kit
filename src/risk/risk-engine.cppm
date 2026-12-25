@@ -177,6 +177,14 @@ public:
                                        const IFXRateProvider& fx) -> RiskCheckResult override {
         RiskCheckResult result;
 
+        // NaN compares false with every limit below and a negative quantity trades
+        // the opposite side, so neither may reach the limit checks.
+        if (!(std::isfinite(order.quantity) && order.quantity > 0.0)) {
+            result.decision = RiskDecision::Reject;
+            result.reason = "Order quantity must be positive and finite";
+            return result;
+        }
+
         // Check if we're in liquidation mode
         if (state_ == PortfolioState::Liquidating) {
             auto pos = portfolio.position(order.symbol);
@@ -279,13 +287,7 @@ public:
             } else if (is_flat(portfolio)) {
                 // Insolvent with nothing left to liquidate: trading cannot resume.
                 rearm_pending_ = false;
-                state_ = PortfolioState::Halted;
-                RiskActionEvent event;
-                event.action = RiskActionEvent::Action::Halt;
-                event.limit_name = "insolvent";
-                event.reason = "NAV is not positive after liquidation";
-                event.timestamp = now;
-                actions.push_back(std::move(event));
+                halt_insolvent("NAV is not positive after liquidation", now, actions);
             }
             // else: insolvent with open risk; the portfolio high re-triggers below
         } else if (drawdown_reference_) {
@@ -300,11 +302,24 @@ public:
         if (hwm > 0 && state_ != PortfolioState::Liquidating && state_ != PortfolioState::Halted) {
             double drawdown = (hwm - nav) / hwm;
 
-            if (drawdown > config_.limits.pnl.max_drawdown_pct) {
+            const bool breached = drawdown > config_.limits.pnl.max_drawdown_pct;
+            if (breached && is_flat(portfolio)) {
+                // Nothing to liquidate, so there is no liquidation to wait for: go
+                // straight to where a completed one would end up.
+                if (nav > 0.0) {
+                    drawdown_reference_ = nav;
+                    RiskActionEvent event;
+                    event.action = RiskActionEvent::Action::Alert;
+                    event.limit_name = "max_drawdown";
+                    event.reason = drawdown_reason(drawdown) + " with no open positions";
+                    event.timestamp = now;
+                    actions.push_back(std::move(event));
+                } else {
+                    halt_insolvent("NAV is not positive and no positions are open", now, actions);
+                }
+            } else if (breached) {
                 state_ = PortfolioState::Liquidating;
-                active_liquidation_reason_ =
-                    "Drawdown " + std::to_string(drawdown * 100.0) + "% exceeds limit " +
-                    std::to_string(config_.limits.pnl.max_drawdown_pct * 100.0) + "%";
+                active_liquidation_reason_ = drawdown_reason(drawdown);
 
                 RiskActionEvent event;
                 event.action = RiskActionEvent::Action::Liquidate;
@@ -374,7 +389,8 @@ public:
         const Currency base = portfolio.base_currency();
 
         for (const auto& [symbol, pos] : portfolio.positions()) {
-            double notional = fx.convert(pos.notional(), pos.currency, base);
+            double notional = fx.convert(
+                pos.notional(), denomination_currency(lookup_info(symbol), &pos, base), base);
 
             metrics.gross_exposure += notional;
             if (pos.is_long()) {
@@ -445,11 +461,14 @@ private:
         [[nodiscard]] auto is_increasing(double order_qty) const -> bool {
             return std::abs(qty_after(order_qty)) > std::abs(current_qty);
         }
+        /// The position changes sign: the old one is closed and a new one opened.
+        [[nodiscard]] auto crosses_zero(double order_qty) const -> bool {
+            const double after = qty_after(order_qty);
+            return std::abs(after) > QTY_EPS && after * current_qty < 0.0;
+        }
         /// |position| does not grow and the position does not change sign.
         [[nodiscard]] auto is_reducing(double order_qty) const -> bool {
-            const double after = qty_after(order_qty);
-            const bool crosses = std::abs(after) > QTY_EPS && after * current_qty < 0.0;
-            return !crosses && !is_increasing(order_qty);
+            return !crosses_zero(order_qty) && !is_increasing(order_qty);
         }
         /// Largest order that keeps |position| <= cap. SIGNED: a buy may add up to
         /// (cap - current), a sell up to (cap + current) — e.g. a 50-share short
@@ -485,19 +504,40 @@ private:
                            [](const auto& entry) { return entry.second.is_flat(); });
     }
 
+    /// Denomination currency of a symbol: reference data, else the live position
+    /// (nullptr = none), else the portfolio base currency.
+    [[nodiscard]] static auto denomination_currency(const InstrumentRiskInfo* info,
+                                                    const Position* pos,
+                                                    Currency base) -> Currency {
+        return info != nullptr ? info->currency : pos != nullptr ? pos->currency : base;
+    }
+
+    [[nodiscard]] auto drawdown_reason(double drawdown) const -> string {
+        return "Drawdown " + std::to_string(drawdown * 100.0) + "% exceeds limit " +
+               std::to_string(config_.limits.pnl.max_drawdown_pct * 100.0) + "%";
+    }
+
+    /// Stop trading for good: no capital is left and there is nothing to liquidate.
+    void halt_insolvent(string reason, Timestamp now, vector<RiskActionEvent>& actions) {
+        state_ = PortfolioState::Halted;
+        RiskActionEvent event;
+        event.action = RiskActionEvent::Action::Halt;
+        event.limit_name = "insolvent";
+        event.reason = std::move(reason);
+        event.timestamp = now;
+        actions.push_back(std::move(event));
+    }
+
     [[nodiscard]] auto make_exposure(const Order& order, const IPortfolio& portfolio,
                                      const IFXRateProvider& fx) const -> Exposure {
-        const auto& book = portfolio.positions();
-        auto it = book.find(order.symbol);
-        const Position* pos = it != book.end() ? &it->second : nullptr;
+        // One symbol only: positions() may be costly for a derived portfolio view.
+        const optional<Position> held = portfolio.position(order.symbol);
+        const Position* pos = held ? &*held : nullptr;
 
         Exposure exp;
         exp.info = lookup_info(order.symbol);
         exp.base = portfolio.base_currency();
-        // Denomination: reference data, else the live position, else base.
-        exp.currency = exp.info != nullptr ? exp.info->currency
-                       : pos != nullptr    ? pos->currency
-                                           : exp.base;
+        exp.currency = denomination_currency(exp.info, pos, exp.base);
         exp.direction = order.side == OrderSide::Buy ? 1.0 : -1.0;
         exp.current_qty = pos != nullptr ? pos->quantity : 0.0;
 
@@ -579,17 +619,15 @@ private:
             if (p.is_flat() || sym == symbol) {
                 continue;
             }
-            const double notional = fx.convert(p.notional(), p.currency, exp.base);
+            const InstrumentRiskInfo* info = lookup_info(sym);
+            const Currency currency = denomination_currency(info, &p, exp.base);
+            const double notional = fx.convert(p.notional(), currency, exp.base);
             (p.is_long() ? totals.long_exposure : totals.short_exposure) += notional;
-            if (by_sector || by_currency) {
-                const InstrumentRiskInfo* info = lookup_info(sym);
-                if (by_sector && sector_of(info) == sector) {
-                    totals.sector_gross += notional;
-                }
-                if (by_currency &&
-                    (info != nullptr ? info->currency : p.currency) == exp.currency) {
-                    totals.currency_gross += notional;
-                }
+            if (by_sector && sector_of(info) == sector) {
+                totals.sector_gross += notional;
+            }
+            if (by_currency && currency == exp.currency) {
+                totals.currency_gross += notional;
             }
         }
         return totals;
@@ -598,6 +636,13 @@ private:
     [[nodiscard]] static auto sector_of(const InstrumentRiskInfo* info) -> const string& {
         static const string UNCLASSIFIED;
         return info != nullptr ? info->sector : UNCLASSIFIED;
+    }
+
+    /// Whether `exposure` is more than `limit` times NAV. Without positive NAV there
+    /// is no capital to support any exposure, so all of it is over the limit.
+    [[nodiscard]] static auto exceeds_nav_multiple(double exposure, double nav,
+                                                   double limit) -> bool {
+        return nav > 0.0 ? exposure / nav > limit : exposure > 0.0;
     }
 
     /// Pass/fail limits on the position and book that `qty` would produce. Only
@@ -642,43 +687,48 @@ private:
                    "pnl.max_daily_loss_pct", result);
         }
 
-        // Limits on absolute exposure only bind when |position| grows.
-        if (exp.is_increasing(qty)) {
-            if (pos_lim.max_notional > 0.0 && new_notional > pos_lim.max_notional) {
-                reject("Exceeds max notional limit", "position.max_notional", result);
-            }
-            if (nav > 0.0 && new_notional / nav > pos_lim.max_concentration_pct &&
-                pos_lim.max_concentration_pct < 1.0) {
-                reject("Exceeds concentration limit", "position.max_concentration", result);
-            }
-            if (by_sector && nav > 0.0 && (rest.sector_gross + new_notional) / nav > sector_limit) {
-                reject("Exceeds sector concentration limit",
-                       "concentration.sector." + (sector.empty() ? string("UNCLASSIFIED") : sector),
-                       result);
-            }
-            if (by_currency && nav > 0.0 &&
-                (rest.currency_gross + new_notional) / nav > currency_limit) {
-                reject("Exceeds currency concentration limit",
-                       "concentration.currency." + currency_to_string(exp.currency), result);
-            }
-
-            const double new_gross = rest.long_exposure + rest.short_exposure + new_notional;
-            if (pf_lim.max_gross_exposure > 0.0 && new_gross > pf_lim.max_gross_exposure) {
-                reject("Exceeds max gross exposure", "portfolio.max_gross_exposure", result);
-            }
-            if (pf_lim.max_leverage > 0.0 && nav > 0.0 && new_gross / nav > pf_lim.max_leverage) {
-                reject("Exceeds max leverage", "portfolio.max_leverage", result);
-            }
+        // Limits on absolute exposure. These also bind when the order flips the
+        // position to a smaller one on the other side: that is new exposure.
+        if (pos_lim.max_notional > 0.0 && new_notional > pos_lim.max_notional) {
+            reject("Exceeds max notional limit", "position.max_notional", result);
+        }
+        if (pos_lim.max_concentration_pct < 1.0 &&
+            exceeds_nav_multiple(new_notional, nav, pos_lim.max_concentration_pct)) {
+            reject("Exceeds concentration limit", "position.max_concentration", result);
+        }
+        if (by_sector &&
+            exceeds_nav_multiple(rest.sector_gross + new_notional, nav, sector_limit)) {
+            reject("Exceeds sector concentration limit",
+                   "concentration.sector." + (sector.empty() ? string("UNCLASSIFIED") : sector),
+                   result);
+        }
+        if (by_currency &&
+            exceeds_nav_multiple(rest.currency_gross + new_notional, nav, currency_limit)) {
+            reject("Exceeds currency concentration limit",
+                   "concentration.currency." + currency_to_string(exp.currency), result);
         }
 
-        // Directional limits can also be worsened by an order that flips the
-        // position to a smaller one on the other side.
+        const double new_gross = rest.long_exposure + rest.short_exposure + new_notional;
+        if (pf_lim.max_gross_exposure > 0.0 && new_gross > pf_lim.max_gross_exposure) {
+            reject("Exceeds max gross exposure", "portfolio.max_gross_exposure", result);
+        }
+        if (pf_lim.max_leverage > 0.0 &&
+            exceeds_nav_multiple(new_gross, nav, pf_lim.max_leverage)) {
+            reject("Exceeds max leverage", "portfolio.max_leverage", result);
+        }
+
+        // Directional limits: only an order that worsens the measure is blocked.
         auto worsens = [](double before, double after, double limit) {
             return limit > 0.0 && after > limit && after > before;
         };
         const double rest_net = rest.long_exposure - rest.short_exposure;
-        if (worsens(std::abs(rest_net + old_value), std::abs(rest_net + new_value),
-                    pf_lim.max_net_exposure)) {
+        double net_before = std::abs(rest_net + old_value);
+        if (exp.crosses_zero(qty)) {
+            // Closing the old position is always allowed, so the opening leg must
+            // also stand on its own, measured from the book with the symbol flat.
+            net_before = std::min(net_before, std::abs(rest_net));
+        }
+        if (worsens(net_before, std::abs(rest_net + new_value), pf_lim.max_net_exposure)) {
             reject("Exceeds max net exposure", "portfolio.max_net_exposure", result);
         }
         if (worsens(rest.long_exposure + std::max(old_value, 0.0),
