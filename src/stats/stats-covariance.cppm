@@ -96,8 +96,15 @@ inline void slide_pair(PairMoments& m, double x_old, double y_old, double x_new,
     const double shift_x = (dx_new - dx_old) / n;
     const double shift_y = (dy_new - dy_old) / n;
 
-    m.sxx = std::max(0.0, m.sxx + dx_new * dx_new - dx_old * dx_old - n * shift_x * shift_x);
-    m.syy = std::max(0.0, m.syy + dy_new * dy_new - dy_old * dy_old - n * shift_y * shift_y);
+    m.sxx += dx_new * dx_new - dx_old * dx_old - n * shift_x * shift_x;
+    m.syy += dy_new * dy_new - dy_old * dy_old - n * shift_y * shift_y;
+    // Not std::max(0.0, x), which would turn NaN into 0 and hide it from the caller
+    if (m.sxx < 0.0) {
+        m.sxx = 0.0;
+    }
+    if (m.syy < 0.0) {
+        m.syy = 0.0;
+    }
     m.sxy += dx_new * dy_new - dx_old * dy_old - n * shift_x * shift_y;
     m.mean_offset_x += shift_x;
     m.mean_offset_y += shift_y;
@@ -147,7 +154,8 @@ auto rolling_pair_statistic(std::span<const double> x, std::span<const double> y
             peak_syy = std::max(peak_syy, m.syy);
             ++updates;
         }
-        if (stale || updates >= resync_interval(window) || !std::isfinite(m.sxx + m.syy + m.sxy) ||
+        if (stale || updates >= resync_interval(window) ||
+            !std::isfinite(m.sxx + m.syy + m.sxy + m.mean_offset_x + m.mean_offset_y) ||
             m.sxx < CANCELLATION_RATIO * peak_sxx || m.syy < CANCELLATION_RATIO * peak_syy) {
             const size_t start = i + 1 - window;
             m = pair_moments(x.subspan(start, window), y.subspan(start, window));
@@ -293,7 +301,8 @@ auto calculate_covariance_matrix(const vector<vector<double>>& returns,
 
 /// Convert covariance matrix to correlation matrix
 ///
-/// Assets without variance get zero correlation to everything but themselves.
+/// Assets without variance get zero correlation to everything but themselves. Entries
+/// that involve a non-finite variance or covariance are NaN.
 /// @return Correlations in [-1, 1]; empty if cov is not square
 auto to_correlation_matrix(const CovarianceMatrix& cov) -> CorrelationMatrix {
     const size_t n = cov.size();
@@ -312,10 +321,12 @@ auto to_correlation_matrix(const CovarianceMatrix& cov) -> CorrelationMatrix {
     vector<vector<double>> corr_matrix(n, vector<double>(n, 0.0));
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = 0; j < n; ++j) {
-            if (i == j) {
-                corr_matrix[i][j] = std::isnan(std_devs[i]) ? std_devs[i] : 1.0;
+            if (!std::isfinite(cov.get(i, j)) || !std::isfinite(std_devs[i]) ||
+                !std::isfinite(std_devs[j])) {
+                corr_matrix[i][j] = detail::QUIET_NAN;
+            } else if (i == j) {
+                corr_matrix[i][j] = 1.0;
             } else if (std_devs[i] != 0.0 && std_devs[j] != 0.0) {
-                // std::clamp passes NaN through
                 corr_matrix[i][j] =
                     std::clamp(cov.get(i, j) / (std_devs[i] * std_devs[j]), -1.0, 1.0);
             }
@@ -355,19 +366,23 @@ auto calculate_ewma_covariance(const vector<vector<double>>& returns, const vect
     }
     weights /= weights.sum();
 
-    // Bias correction for weighted sample: 1 / (1 - sum(w^2))
-    const double bias_denominator = 1.0 - weights.square().sum();
+    // Bias correction for weighted sample: 1 / (1 - sum(w^2)). With 1 - w_last equal to
+    // the sum of the other weights, this form does not cancel when w_last is close to 1.
+    const auto head = weights.head(n_obs - 1);
+    const double bias_denominator = head.sum() * (1.0 + weights(n_obs - 1)) - head.square().sum();
     if (!(bias_denominator > 1e-12)) {
         return CovarianceMatrix{};
     }
     const Eigen::ArrayXd sqrt_weights = weights.sqrt();
 
-    // One column per asset, centered on its weighted mean and scaled by sqrt(weight)
+    // One column per asset, centered on its weighted mean and scaled by sqrt(weight).
+    // Anchoring on the newest observation, which has the largest weight, keeps an old
+    // outlier of negligible weight from costing the recent observations precision.
     Eigen::MatrixXd weighted(n_obs, n_assets);
     for (Eigen::Index i = 0; i < n_assets; ++i) {
         const auto& row = returns[static_cast<size_t>(i)];
         auto col = weighted.col(i).array();
-        col = Eigen::Map<const Eigen::ArrayXd>(row.data(), n_obs) - row.front();
+        col = Eigen::Map<const Eigen::ArrayXd>(row.data(), n_obs) - row.back();
         const double mean = (col * weights).sum();
         col = (col - mean) * sqrt_weights;
     }

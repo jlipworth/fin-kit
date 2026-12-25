@@ -87,6 +87,24 @@ private:
     std::vector<double> ranks_y_;
 };
 
+/// Autocorrelation at lag < data.size(), given the moments of data. 0 if data is constant.
+inline auto autocorrelation(std::span<const double> data, size_t lag,
+                            const CentralMoments& moments) -> double {
+    if (is_negligible_variance(moments.m2 / static_cast<double>(data.size()), moments.mean())) {
+        return 0.0;
+    }
+
+    const auto n_pairs = static_cast<Eigen::Index>(data.size() - lag);
+    const Eigen::Map<const Eigen::ArrayXd> x(data.data(), static_cast<Eigen::Index>(data.size()));
+
+    // Covariance: sum of (x_t - mean) * (x_{t+lag} - mean) for t = 0 to n-lag-1
+    const double cov = ((x.head(n_pairs) - moments.anchor - moments.mean_offset) *
+                        (x.tail(n_pairs) - moments.anchor - moments.mean_offset))
+                           .sum();
+
+    return cov / moments.m2;
+}
+
 } // namespace finkit::stats::detail
 
 export namespace finkit::stats {
@@ -154,27 +172,14 @@ auto calculate_autocorrelation(span<const double> data, size_t lag) -> double {
         return std::numeric_limits<double>::quiet_NaN();
     }
 
-    const auto n_pairs = static_cast<Eigen::Index>(data.size() - lag);
-    const Eigen::Map<const Eigen::ArrayXd> x(data.data(), static_cast<Eigen::Index>(data.size()));
-
-    // Variance: sum of (x_t - mean)^2 for all t
-    const auto m = detail::central_moments<false>(data);
-    if (detail::is_negligible_variance(m.m2 / static_cast<double>(data.size()), m.mean())) {
-        return 0.0;
-    }
-
-    // Covariance: sum of (x_t - mean) * (x_{t+lag} - mean) for t = 0 to n-lag-1
-    const double cov = ((x.head(n_pairs) - m.anchor - m.mean_offset) *
-                        (x.tail(n_pairs) - m.anchor - m.mean_offset))
-                           .sum();
-
-    return cov / m.m2;
+    return detail::autocorrelation(data, lag, detail::central_moments<false>(data));
 }
 
 /// Analyze signal quality against subsequent returns
 /// @param signals Signal values (positive = long, negative = short)
 /// @param returns Forward returns (aligned with signals)
-/// @return SignalMetrics with quality statistics
+/// @return SignalMetrics with quality statistics. NaN in either series makes the hit rate
+///         and IC statistics NaN; NaN in signals also the statistics of the signal alone.
 auto analyze_signal(span<const double> signals, span<const double> returns) -> SignalMetrics {
     if (signals.size() != returns.size() || signals.empty()) {
         return SignalMetrics{};
@@ -186,8 +191,12 @@ auto analyze_signal(span<const double> signals, span<const double> returns) -> S
     size_t correct = 0;
     size_t total = 0;
     double sum_abs_signal = 0.0;
+    bool nan_signal = false;
+    bool nan_return = false;
 
     for (size_t i = 0; i < n; ++i) {
+        nan_signal = nan_signal || std::isnan(signals[i]);
+        nan_return = nan_return || std::isnan(returns[i]);
         if (std::abs(signals[i]) > 1e-10) { // Non-zero signal
             ++total;
             if ((signals[i] > 0 && returns[i] > 0) || (signals[i] < 0 && returns[i] < 0)) {
@@ -198,6 +207,13 @@ auto analyze_signal(span<const double> signals, span<const double> returns) -> S
     }
 
     double hit_rate = total > 0 ? static_cast<double>(correct) / static_cast<double>(total) : 0.0;
+    double avg_strength = total > 0 ? sum_abs_signal / static_cast<double>(total) : 0.0;
+    if (nan_signal) {
+        avg_strength = detail::QUIET_NAN;
+    }
+    if (nan_signal || nan_return) {
+        hit_rate = detail::QUIET_NAN;
+    }
 
     // Information Coefficient (Spearman rank correlation)
     double ic = calculate_ic(signals, returns);
@@ -214,8 +230,7 @@ auto analyze_signal(span<const double> signals, span<const double> returns) -> S
     return SignalMetrics{.hit_rate = hit_rate,
                          .information_coef = ic,
                          .information_ratio = ir,
-                         .avg_signal_strength =
-                             total > 0 ? sum_abs_signal / static_cast<double>(total) : 0.0,
+                         .avg_signal_strength = avg_strength,
                          .signal_autocorr = autocorr,
                          .observations = n,
                          .correct_predictions = correct,
@@ -274,10 +289,21 @@ auto analyze_signal_decay(span<const double> signals, const vector<vector<double
 }
 
 /// Calculate partial autocorrelation function (PACF)
-/// @return max_lag + 1 values; NaN at lags >= data.size(), where it is undefined
+/// @return max_lag + 1 values; NaN at lags >= data.size(), where it is undefined, and at
+///         all lags if data contains non-finite values. Empty if max_lag is so large that
+///         a vector cannot hold the result.
 auto calculate_pacf(span<const double> data, size_t max_lag) -> vector<double> {
-    vector<double> pacf(max_lag + 1, std::numeric_limits<double>::quiet_NaN());
+    if (max_lag >= vector<double>{}.max_size()) {
+        return {};
+    }
+
+    vector<double> pacf(max_lag + 1, detail::QUIET_NAN);
     if (data.empty()) {
+        return pacf;
+    }
+
+    const auto moments = detail::central_moments<false>(data);
+    if (!std::isfinite(moments.m2)) {
         return pacf;
     }
 
@@ -288,7 +314,7 @@ auto calculate_pacf(span<const double> data, size_t max_lag) -> vector<double> {
     // Calculate ACF first
     vector<double> acf(last_lag + 1);
     for (size_t k = 0; k <= last_lag; ++k) {
-        acf[k] = calculate_autocorrelation(data, k);
+        acf[k] = detail::autocorrelation(data, k, moments);
     }
 
     // Durbin-Levinson recursion for PACF

@@ -35,6 +35,9 @@ class RollingAccumulator {
 ### Rolling Functions
 
 All functions return vectors NaN-padded at the start until window is filled.
+Non-finite inputs only affect the windows that contain them (`ewma` and `ewma_std`
+have infinite memory, so there a NaN persists). `rolling_percentile_rank` is NaN for
+every window containing NaN or an infinity.
 
 ```cpp
 auto rolling_stats(span<const double> data, size_t window) -> RollingStats;
@@ -83,19 +86,30 @@ auto rolling_beta(span<const double> y, span<const double> x,
                   size_t window) -> vector<double>;
 ```
 
+`to_correlation_matrix` returns 0 between an asset without variance and any other,
+and NaN for every entry involving a non-finite variance or covariance.
+
 ## Signal Analysis
 
 ### SignalMetrics
 
 ```cpp
 struct SignalMetrics {
-    double hit_rate;            // % correct direction predictions
+    double hit_rate;            // Fraction of correct direction predictions
     double information_coef;    // IC: rank correlation with returns
-    double information_ratio;   // IC / std(IC)
-    double avg_signal_strength;
-    double signal_autocorr;
+    double information_ratio;   // IC / std error of IC (signed t-stat; NaN if n < 3)
+    double avg_signal_strength; // Mean absolute value of the non-zero signals
+    double signal_autocorr;     // First-order autocorrelation
+    size_t observations;        // Length of the series
+    size_t correct_predictions; // Predictions whose sign matched the return
+    size_t total_predictions;   // Non-zero signals
 };
 ```
+
+`information_ratio` is the t-statistic `IC * sqrt((n - 2) / (1 - IC^2))`. It keeps
+the sign of the IC and is infinite for a perfect rank correlation. NaN in either
+series makes `hit_rate`, `information_coef` and `information_ratio` NaN; NaN in the
+signals does the same to `avg_signal_strength` and `signal_autocorr`.
 
 ### Functions
 
@@ -111,6 +125,9 @@ auto analyze_signal_decay(span<const double> signals,
 auto calculate_pacf(span<const double> data, size_t max_lag) -> vector<double>;
 auto test_stationarity(span<const double> data) -> StationarityResult;
 ```
+
+`calculate_pacf` returns `max_lag + 1` values, all NaN if the data contains a
+non-finite value.
 
 ## Return Metrics
 
@@ -155,6 +172,9 @@ auto calculate_return_metrics(span<const double> returns,
                               double risk_free_rate = 0.0,
                               double periods_per_year = 252.0) -> ReturnMetrics;
 ```
+
+NaN in the returns (at least 2 observations) makes every statistic NaN.
+`max_drawdown` is also NaN if an infinite return or overflow makes wealth non-finite.
 
 ## Usage
 
