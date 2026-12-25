@@ -4,6 +4,12 @@
 /// Provides covariance matrix estimation, correlation analysis, and
 /// related linear algebra operations for portfolio risk calculations.
 /// Uses Eigen for numerical stability and performance.
+///
+/// Conventions:
+/// - Malformed input (ragged rows, label/row count mismatch, non-square matrix,
+///   out-of-range parameter) yields an empty result (size() == 0).
+/// - Correlation and beta are 0 when a series has no variation, and NaN when the
+///   input contains non-finite values. Correlations lie in [-1, 1].
 
 module;
 
@@ -11,13 +17,187 @@ module;
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 export module finkit.stats:covariance;
+
+import :rolling;
+
+// Module-internal helpers
+namespace finkit::stats::detail {
+
+/// Centered second-order sums of a pair of series. Means are stored relative to
+/// per-series anchors so that a large common offset costs no precision.
+struct PairMoments {
+    double anchor_x{0.0};
+    double anchor_y{0.0};
+    double mean_offset_x{0.0}; // mean(x) - anchor_x
+    double mean_offset_y{0.0};
+    double sxx{0.0};
+    double syy{0.0};
+    double sxy{0.0};
+    size_t count{0};
+
+    [[nodiscard]] auto x_is_constant() const -> bool {
+        return is_negligible_variance(sxx / static_cast<double>(count - 1),
+                                      anchor_x + mean_offset_x);
+    }
+
+    [[nodiscard]] auto y_is_constant() const -> bool {
+        return is_negligible_variance(syy / static_cast<double>(count - 1),
+                                      anchor_y + mean_offset_y);
+    }
+
+    [[nodiscard]] auto correlation() const -> double {
+        if (std::isnan(sxy)) {
+            return QUIET_NAN;
+        }
+        if (x_is_constant() || y_is_constant()) {
+            return 0.0;
+        }
+        return std::clamp(sxy / (std::sqrt(sxx) * std::sqrt(syy)), -1.0, 1.0);
+    }
+
+    /// Slope of y on x
+    [[nodiscard]] auto beta() const -> double {
+        if (std::isnan(sxy)) {
+            return QUIET_NAN;
+        }
+        return x_is_constant() ? 0.0 : sxy / sxx;
+    }
+};
+
+/// Exact (two-pass, allocation-free) moments of two equally long series (size >= 2)
+inline auto pair_moments(std::span<const double> x, std::span<const double> y) -> PairMoments {
+    const auto n = static_cast<Eigen::Index>(x.size());
+    const Eigen::Map<const Eigen::ArrayXd> vx(x.data(), n);
+    const Eigen::Map<const Eigen::ArrayXd> vy(y.data(), n);
+
+    PairMoments m{.anchor_x = x.front(), .anchor_y = y.front(), .count = x.size()};
+    m.mean_offset_x = (vx - m.anchor_x).mean();
+    m.mean_offset_y = (vy - m.anchor_y).mean();
+    m.sxx = (vx - m.anchor_x - m.mean_offset_x).square().sum();
+    m.syy = (vy - m.anchor_y - m.mean_offset_y).square().sum();
+    m.sxy = ((vx - m.anchor_x - m.mean_offset_x) * (vy - m.anchor_y - m.mean_offset_y)).sum();
+    return m;
+}
+
+/// O(1) replacement of one observation pair in a window's moments
+inline void slide_pair(PairMoments& m, double x_old, double y_old, double x_new, double y_new) {
+    const auto n = static_cast<double>(m.count);
+    // Deviations from the outgoing window's means
+    const double dx_old = x_old - m.anchor_x - m.mean_offset_x;
+    const double dy_old = y_old - m.anchor_y - m.mean_offset_y;
+    const double dx_new = x_new - m.anchor_x - m.mean_offset_x;
+    const double dy_new = y_new - m.anchor_y - m.mean_offset_y;
+    const double shift_x = (dx_new - dx_old) / n;
+    const double shift_y = (dy_new - dy_old) / n;
+
+    m.sxx = std::max(0.0, m.sxx + dx_new * dx_new - dx_old * dx_old - n * shift_x * shift_x);
+    m.syy = std::max(0.0, m.syy + dy_new * dy_new - dy_old * dy_old - n * shift_y * shift_y);
+    m.sxy += dx_new * dy_new - dx_old * dy_old - n * shift_x * shift_y;
+    m.mean_offset_x += shift_x;
+    m.mean_offset_y += shift_y;
+}
+
+/// Apply statistic(PairMoments) to every complete window; NaN where the window is
+/// incomplete or contains a non-finite value. Amortized O(1) per element, with
+/// exact recomputation periodically and whenever cancellation would cost precision.
+template <typename Statistic>
+auto rolling_pair_statistic(std::span<const double> x, std::span<const double> y, size_t window,
+                            Statistic statistic) -> std::vector<double> {
+    const size_t n = x.size();
+    std::vector<double> result(n, QUIET_NAN);
+
+    if (n < window || window < 2)
+        return result;
+
+    const auto is_finite_pair = [x, y](size_t i) {
+        return std::isfinite(x[i]) && std::isfinite(y[i]);
+    };
+
+    PairMoments m;
+    size_t nonfinite = 0; // Pairs in the window with a non-finite value
+    size_t updates = 0;
+    double peak_sxx = 0.0;
+    double peak_syy = 0.0;
+    bool stale = true; // m does not reflect the current window
+
+    for (size_t i = 0; i < n; ++i) {
+        if (!is_finite_pair(i)) {
+            ++nonfinite;
+        }
+        if (i >= window && !is_finite_pair(i - window)) {
+            --nonfinite;
+        }
+        if (i + 1 < window) {
+            continue;
+        }
+        if (nonfinite > 0) {
+            stale = true;
+            continue;
+        }
+
+        if (!stale) {
+            slide_pair(m, x[i - window], y[i - window], x[i], y[i]);
+            peak_sxx = std::max(peak_sxx, m.sxx);
+            peak_syy = std::max(peak_syy, m.syy);
+            ++updates;
+        }
+        if (stale || updates >= resync_interval(window) || !std::isfinite(m.sxx + m.syy + m.sxy) ||
+            m.sxx < CANCELLATION_RATIO * peak_sxx || m.syy < CANCELLATION_RATIO * peak_syy) {
+            const size_t start = i + 1 - window;
+            m = pair_moments(x.subspan(start, window), y.subspan(start, window));
+            peak_sxx = m.sxx;
+            peak_syy = m.syy;
+            updates = 0;
+            stale = false;
+        }
+        result[i] = statistic(m);
+    }
+
+    return result;
+}
+
+/// True if returns is a non-empty rectangular (assets x observations) table with one
+/// label per asset and at least 2 observations
+inline auto is_valid_return_table(const std::vector<std::vector<double>>& returns,
+                                  const std::vector<std::string>& symbols) -> bool {
+    if (returns.empty() || symbols.size() != returns.size() || returns.front().size() < 2) {
+        return false;
+    }
+    const size_t n_obs = returns.front().size();
+    return std::ranges::all_of(returns, [n_obs](const auto& row) { return row.size() == n_obs; });
+}
+
+inline auto is_square(const std::vector<std::vector<double>>& matrix) -> bool {
+    return std::ranges::all_of(matrix,
+                               [&matrix](const auto& row) { return row.size() == matrix.size(); });
+}
+
+/// scale * X' * X for column-per-asset X, computing only one triangle
+inline auto scaled_gram(const Eigen::MatrixXd& columns,
+                        double scale) -> std::vector<std::vector<double>> {
+    const Eigen::Index n = columns.cols();
+    Eigen::MatrixXd gram = Eigen::MatrixXd::Zero(n, n);
+    gram.selfadjointView<Eigen::Lower>().rankUpdate(columns.transpose(), scale);
+
+    std::vector<std::vector<double>> result(static_cast<size_t>(n),
+                                            std::vector<double>(static_cast<size_t>(n)));
+    for (Eigen::Index j = 0; j < n; ++j) {
+        for (Eigen::Index i = j; i < n; ++i) {
+            const double value = gram(i, j);
+            result[static_cast<size_t>(i)][static_cast<size_t>(j)] = value;
+            result[static_cast<size_t>(j)][static_cast<size_t>(i)] = value;
+        }
+    }
+    return result;
+}
+
+} // namespace finkit::stats::detail
 
 export namespace finkit::stats {
 
@@ -60,17 +240,16 @@ auto covariance(span<const double> x, span<const double> y) -> double {
     }
 
     const auto n = static_cast<Eigen::Index>(x.size());
+    const Eigen::Map<const Eigen::ArrayXd> vx(x.data(), n);
+    const Eigen::Map<const Eigen::ArrayXd> vy(y.data(), n);
 
-    // Map to Eigen vectors (no copy)
-    Eigen::Map<const Eigen::VectorXd> vx(x.data(), n);
-    Eigen::Map<const Eigen::VectorXd> vy(y.data(), n);
+    // Center lazily (no temporaries), relative to the first element for precision
+    const double x0 = x.front();
+    const double y0 = y.front();
+    const double mean_x = (vx - x0).mean();
+    const double mean_y = (vy - y0).mean();
 
-    // Center the data
-    Eigen::VectorXd cx = vx.array() - vx.mean();
-    Eigen::VectorXd cy = vy.array() - vy.mean();
-
-    // Sample covariance: dot(cx, cy) / (n - 1)
-    return cx.dot(cy) / static_cast<double>(n - 1);
+    return ((vx - x0 - mean_x) * (vy - y0 - mean_y)).sum() / static_cast<double>(n - 1);
 }
 
 /// Calculate Pearson correlation between two series
@@ -79,105 +258,67 @@ auto correlation(span<const double> x, span<const double> y) -> double {
         return std::numeric_limits<double>::quiet_NaN();
     }
 
-    const auto n = static_cast<Eigen::Index>(x.size());
-
-    // Map to Eigen vectors (no copy)
-    Eigen::Map<const Eigen::VectorXd> vx(x.data(), n);
-    Eigen::Map<const Eigen::VectorXd> vy(y.data(), n);
-
-    // Center the data
-    Eigen::VectorXd cx = vx.array() - vx.mean();
-    Eigen::VectorXd cy = vy.array() - vy.mean();
-
-    // Correlation: dot(cx, cy) / (norm(cx) * norm(cy))
-    double denom = cx.norm() * cy.norm();
-    return denom > 1e-10 ? cx.dot(cy) / denom : 0.0;
+    return detail::pair_moments(x, y).correlation();
 }
 
 /// Calculate covariance matrix from return series
 /// @param returns Matrix of returns: returns[symbol_idx][time_idx]
-/// @param symbols Symbol names for labeling
-/// @return CovarianceMatrix with sample covariances
+/// @param symbols Symbol names for labeling (one per row of returns)
+/// @return CovarianceMatrix with sample covariances; empty if the input is ragged,
+///         mislabeled or has fewer than 2 observations
 auto calculate_covariance_matrix(const vector<vector<double>>& returns,
                                  const vector<string>& symbols) -> CovarianceMatrix {
+    if (!detail::is_valid_return_table(returns, symbols)) {
+        return CovarianceMatrix{};
+    }
+
     const auto n_assets = static_cast<Eigen::Index>(returns.size());
-    if (n_assets == 0 || returns[0].empty()) {
-        return CovarianceMatrix{};
-    }
+    const auto n_obs = static_cast<Eigen::Index>(returns.front().size());
 
-    const auto n_obs = static_cast<Eigen::Index>(returns[0].size());
-
-    // Need at least 2 observations for sample covariance (divides by n_obs - 1)
-    if (n_obs <= 1) {
-        return CovarianceMatrix{};
-    }
-
-    // Build Eigen matrix from input (assets x observations)
-    Eigen::MatrixXd R(n_assets, n_obs);
+    // One centered column per asset
+    Eigen::MatrixXd centered(n_obs, n_assets);
     for (Eigen::Index i = 0; i < n_assets; ++i) {
-        for (Eigen::Index t = 0; t < n_obs; ++t) {
-            R(i, t) = returns[static_cast<size_t>(i)][static_cast<size_t>(t)];
-        }
+        const auto& row = returns[static_cast<size_t>(i)];
+        auto col = centered.col(i).array();
+        col = Eigen::Map<const Eigen::ArrayXd>(row.data(), n_obs) - row.front();
+        col -= col.mean();
     }
 
-    // Center: subtract row means
-    Eigen::VectorXd means = R.rowwise().mean();
-    Eigen::MatrixXd centered = R.colwise() - means;
-
-    // Covariance: (centered * centered') / (n - 1)
-    Eigen::MatrixXd cov = (centered * centered.transpose()) / static_cast<double>(n_obs - 1);
-
-    // Convert back to vector<vector<double>>
-    vector<vector<double>> cov_matrix(static_cast<size_t>(n_assets),
-                                      vector<double>(static_cast<size_t>(n_assets)));
-    for (Eigen::Index i = 0; i < n_assets; ++i) {
-        for (Eigen::Index j = 0; j < n_assets; ++j) {
-            cov_matrix[static_cast<size_t>(i)][static_cast<size_t>(j)] = cov(i, j);
-        }
-    }
-
-    return CovarianceMatrix{.matrix = std::move(cov_matrix),
+    return CovarianceMatrix{.matrix =
+                                detail::scaled_gram(centered, 1.0 / static_cast<double>(n_obs - 1)),
                             .symbols = symbols,
                             .observations = static_cast<size_t>(n_obs),
                             .lookback_days = std::nullopt};
 }
 
 /// Convert covariance matrix to correlation matrix
+///
+/// Assets without variance get zero correlation to everything but themselves.
+/// @return Correlations in [-1, 1]; empty if cov is not square
 auto to_correlation_matrix(const CovarianceMatrix& cov) -> CorrelationMatrix {
-    const auto n = static_cast<Eigen::Index>(cov.size());
-    if (n == 0) {
+    const size_t n = cov.size();
+    if (n == 0 || !detail::is_square(cov.matrix)) {
         return CorrelationMatrix{};
     }
 
-    // Build Eigen matrix from input
-    Eigen::MatrixXd S(n, n);
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < n; ++j) {
-            S(i, j) = cov.get(static_cast<size_t>(i), static_cast<size_t>(j));
-        }
+    // Standard deviations; 0 marks an asset without variance
+    vector<double> std_devs(n);
+    for (size_t i = 0; i < n; ++i) {
+        const double variance = cov.variance(i);
+        std_devs[i] = variance <= 1e-30 ? 0.0 : std::sqrt(variance);
     }
-
-    // Get standard deviations from diagonal
-    Eigen::VectorXd std_devs = S.diagonal().array().sqrt();
 
     // Correlation: C_ij = S_ij / (sigma_i * sigma_j)
-    Eigen::MatrixXd C(n, n);
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < n; ++j) {
-            if (std_devs(i) > 1e-10 && std_devs(j) > 1e-10) {
-                C(i, j) = S(i, j) / (std_devs(i) * std_devs(j));
-            } else {
-                C(i, j) = (i == j) ? 1.0 : 0.0;
+    vector<vector<double>> corr_matrix(n, vector<double>(n, 0.0));
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            if (i == j) {
+                corr_matrix[i][j] = std::isnan(std_devs[i]) ? std_devs[i] : 1.0;
+            } else if (std_devs[i] != 0.0 && std_devs[j] != 0.0) {
+                // std::clamp passes NaN through
+                corr_matrix[i][j] =
+                    std::clamp(cov.get(i, j) / (std_devs[i] * std_devs[j]), -1.0, 1.0);
             }
-        }
-    }
-
-    // Convert back to vector<vector<double>>
-    vector<vector<double>> corr_matrix(static_cast<size_t>(n),
-                                       vector<double>(static_cast<size_t>(n)));
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < n; ++j) {
-            corr_matrix[static_cast<size_t>(i)][static_cast<size_t>(j)] = C(i, j);
         }
     }
 
@@ -187,68 +328,51 @@ auto to_correlation_matrix(const CovarianceMatrix& cov) -> CorrelationMatrix {
 
 /// Calculate exponentially weighted covariance matrix
 /// @param returns Matrix of returns: returns[symbol_idx][time_idx]
-/// @param symbols Symbol names
-/// @param halflife Halflife in periods for exponential weighting
+/// @param symbols Symbol names (one per row of returns)
+/// @param halflife Halflife in periods for exponential weighting (finite, > 0)
+/// @return Empty if the input is ragged, mislabeled or has fewer than 2 observations,
+///         if halflife is invalid, or if it is so short that effectively a single
+///         observation carries all the weight
 auto calculate_ewma_covariance(const vector<vector<double>>& returns, const vector<string>& symbols,
                                double halflife) -> CovarianceMatrix {
+    if (!detail::is_valid_return_table(returns, symbols) || !std::isfinite(halflife) ||
+        halflife <= 0.0) {
+        return CovarianceMatrix{};
+    }
+
     const auto n_assets = static_cast<Eigen::Index>(returns.size());
-    if (n_assets == 0 || returns[0].empty()) {
-        return CovarianceMatrix{};
-    }
-
-    const auto n_obs = static_cast<Eigen::Index>(returns[0].size());
-
-    // Need at least 2 observations for bias correction (divides by 1 - sum(w^2))
-    if (n_obs < 2) {
-        return CovarianceMatrix{};
-    }
+    const auto n_obs = static_cast<Eigen::Index>(returns.front().size());
 
     // Decay factor from halflife
-    double lambda = std::pow(0.5, 1.0 / halflife);
+    const double lambda = std::exp2(-1.0 / halflife);
 
-    // Calculate weights (most recent has highest weight)
-    Eigen::VectorXd weights(n_obs);
-    for (Eigen::Index t = 0; t < n_obs; ++t) {
-        weights(t) = std::pow(lambda, static_cast<double>(n_obs - 1 - t));
+    // Normalized weights (most recent has highest weight)
+    Eigen::ArrayXd weights(n_obs);
+    double w = 1.0;
+    for (Eigen::Index t = n_obs - 1; t >= 0; --t) {
+        weights(t) = w;
+        w *= lambda;
     }
-    weights /= weights.sum(); // Normalize
-
-    // Build Eigen matrix from input (assets x observations)
-    Eigen::MatrixXd R(n_assets, n_obs);
-    for (Eigen::Index i = 0; i < n_assets; ++i) {
-        for (Eigen::Index t = 0; t < n_obs; ++t) {
-            R(i, t) = returns[static_cast<size_t>(i)][static_cast<size_t>(t)];
-        }
-    }
-
-    // Weighted means: sum(w_t * r_t) for each asset
-    Eigen::VectorXd means = R * weights;
-
-    // Center the data
-    Eigen::MatrixXd centered = R.colwise() - means;
-
-    // Weight the centered data: each column scaled by sqrt(weight)
-    Eigen::MatrixXd weighted_centered =
-        centered.array().rowwise() * weights.transpose().array().sqrt();
-
-    // Weighted covariance: (weighted_centered * weighted_centered')
-    Eigen::MatrixXd cov = weighted_centered * weighted_centered.transpose();
+    weights /= weights.sum();
 
     // Bias correction for weighted sample: 1 / (1 - sum(w^2))
-    double sum_sq_weights = weights.squaredNorm();
-    double correction = 1.0 / (1.0 - sum_sq_weights);
-    cov *= correction;
+    const double bias_denominator = 1.0 - weights.square().sum();
+    if (!(bias_denominator > 1e-12)) {
+        return CovarianceMatrix{};
+    }
+    const Eigen::ArrayXd sqrt_weights = weights.sqrt();
 
-    // Convert back to vector<vector<double>>
-    vector<vector<double>> cov_matrix(static_cast<size_t>(n_assets),
-                                      vector<double>(static_cast<size_t>(n_assets)));
+    // One column per asset, centered on its weighted mean and scaled by sqrt(weight)
+    Eigen::MatrixXd weighted(n_obs, n_assets);
     for (Eigen::Index i = 0; i < n_assets; ++i) {
-        for (Eigen::Index j = 0; j < n_assets; ++j) {
-            cov_matrix[static_cast<size_t>(i)][static_cast<size_t>(j)] = cov(i, j);
-        }
+        const auto& row = returns[static_cast<size_t>(i)];
+        auto col = weighted.col(i).array();
+        col = Eigen::Map<const Eigen::ArrayXd>(row.data(), n_obs) - row.front();
+        const double mean = (col * weights).sum();
+        col = (col - mean) * sqrt_weights;
     }
 
-    return CovarianceMatrix{.matrix = std::move(cov_matrix),
+    return CovarianceMatrix{.matrix = detail::scaled_gram(weighted, 1.0 / bias_denominator),
                             .symbols = symbols,
                             .observations = static_cast<size_t>(n_obs),
                             .lookback_days = std::nullopt};
@@ -261,19 +385,8 @@ auto rolling_correlation(span<const double> x, span<const double> y,
         return {};
     }
 
-    const size_t n = x.size();
-    vector<double> result(n, std::numeric_limits<double>::quiet_NaN());
-
-    if (n < window || window < 2)
-        return result;
-
-    for (size_t i = window - 1; i < n; ++i) {
-        span<const double> x_window(x.data() + i + 1 - window, window);
-        span<const double> y_window(y.data() + i + 1 - window, window);
-        result[i] = correlation(x_window, y_window);
-    }
-
-    return result;
+    return detail::rolling_pair_statistic(
+        x, y, window, [](const detail::PairMoments& m) { return m.correlation(); });
 }
 
 /// Calculate rolling beta (regression slope) of y on x
@@ -282,61 +395,41 @@ auto rolling_beta(span<const double> y, span<const double> x, size_t window) -> 
         return {};
     }
 
-    const size_t n = x.size();
-    vector<double> result(n, std::numeric_limits<double>::quiet_NaN());
-
-    if (n < window || window < 2)
-        return result;
-
-    for (size_t i = window - 1; i < n; ++i) {
-        span<const double> x_window(x.data() + i + 1 - window, window);
-        span<const double> y_window(y.data() + i + 1 - window, window);
-
-        double cov_xy = covariance(x_window, y_window);
-        double var_x = covariance(x_window, x_window);
-
-        result[i] = var_x > 1e-10 ? cov_xy / var_x : 0.0;
-    }
-
-    return result;
+    return detail::rolling_pair_statistic(x, y, window,
+                                          [](const detail::PairMoments& m) { return m.beta(); });
 }
 
 /// Shrinkage estimator for covariance matrix (Ledoit-Wolf style)
 /// Shrinks toward identity matrix scaled by average variance
+/// @param shrinkage_intensity Weight of the target, in [0, 1]
+/// @return Empty if sample_cov is not square or shrinkage_intensity is out of range
 auto shrink_covariance(const CovarianceMatrix& sample_cov,
                        double shrinkage_intensity) -> CovarianceMatrix {
-    const auto n = static_cast<Eigen::Index>(sample_cov.size());
+    if (!detail::is_square(sample_cov.matrix) ||
+        !(shrinkage_intensity >= 0.0 && shrinkage_intensity <= 1.0)) {
+        return CovarianceMatrix{};
+    }
+
+    const size_t n = sample_cov.size();
     if (n == 0)
         return sample_cov;
 
-    // Build Eigen matrix from input
-    Eigen::MatrixXd S(n, n);
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < n; ++j) {
-            S(i, j) = sample_cov.get(static_cast<size_t>(i), static_cast<size_t>(j));
-        }
-    }
-
     // Target: scaled identity matrix with average variance
-    double avg_var = S.diagonal().mean();
-    Eigen::MatrixXd target = avg_var * Eigen::MatrixXd::Identity(n, n);
+    double avg_var = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        avg_var += sample_cov.variance(i) / static_cast<double>(n);
+    }
 
     // Shrinkage: alpha * target + (1 - alpha) * sample
-    Eigen::MatrixXd shrunk = shrinkage_intensity * target + (1.0 - shrinkage_intensity) * S;
-
-    // Convert back to vector<vector<double>>
-    vector<vector<double>> shrunk_matrix(static_cast<size_t>(n),
-                                         vector<double>(static_cast<size_t>(n)));
-    for (Eigen::Index i = 0; i < n; ++i) {
-        for (Eigen::Index j = 0; j < n; ++j) {
-            shrunk_matrix[static_cast<size_t>(i)][static_cast<size_t>(j)] = shrunk(i, j);
+    CovarianceMatrix shrunk = sample_cov;
+    for (size_t i = 0; i < n; ++i) {
+        for (double& value : shrunk.matrix[i]) {
+            value *= 1.0 - shrinkage_intensity;
         }
+        shrunk.matrix[i][i] += shrinkage_intensity * avg_var;
     }
 
-    return CovarianceMatrix{.matrix = std::move(shrunk_matrix),
-                            .symbols = sample_cov.symbols,
-                            .observations = sample_cov.observations,
-                            .lookback_days = sample_cov.lookback_days};
+    return shrunk;
 }
 
 } // namespace finkit::stats
