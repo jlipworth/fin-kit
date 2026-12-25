@@ -27,7 +27,8 @@ repos:
   - repo: local
     hooks:
       - id: check-no-iostream
-        name: Check no iostream in headers
-        entry: bash -c 'grep -l "#include <iostream>" "$@" | grep -E "\.hpp$|\.h$" && exit 1 || exit 0'
+        name: Check no iostream in module interfaces and headers
+        # The trailing "--" fills $0 so the first filename is not dropped from "$@"
+        entry: bash -c '! grep -nE "^[[:space:]]*#[[:space:]]*include[[:space:]]*<iostream>" "$@" /dev/null' --
         language: system
-        types: [c++]
+        files: '\.(cppm|hpp|h)$'

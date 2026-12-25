@@ -1,13 +1,14 @@
 CompileFlags:
+  # Conan's cmake_layout() puts the Release tree here (see docs/SETUP.md). For a
+  # Debug-only checkout, point this at build/build/Debug instead.
   CompilationDatabase: build/build/Release
 
 # Use LLVM Clang for C++20 modules support
 # clangd should pick up the right compiler from compile_commands.json
 
+# clang-tidy runs in the editor with the checks from .clang-tidy
 Diagnostics:
   UnusedIncludes: None
-  ClangTidy:
-    Remove: ['*']  # Disable clang-tidy in LSP; run manually post-build
 
 InlayHints:
   Enabled: true

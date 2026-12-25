@@ -1,5 +1,22 @@
+# Steps run in separate containers that share only the workspace, so the Conan
+# cache lives in build/conan-home rather than ~/.conan2. conanfile.py uses
+# cmake_layout() with -of=build, so each build tree is build/build/<build_type>.
+#
+# Requires Woodpecker 3.16+ for optional step dependencies.
 variables:
   - &image "fin-kit-ci:latest"
+  - &bun_image "oven/bun:1"
+  # Keep compiler.version in step with LLVM_VERSION in ci/Dockerfile
+  - &conan_install_release >-
+    uv run conan install . --build=missing -of=build
+    -s compiler=clang -s compiler.version=21
+    -s compiler.cppstd=20 -s compiler.libcxx=libc++
+    -s build_type=Release
+  - &conan_install_debug >-
+    uv run conan install . --build=missing -of=build
+    -s compiler=clang -s compiler.version=21
+    -s compiler.cppstd=20 -s compiler.libcxx=libc++
+    -s build_type=Debug
 
 steps:
   build-image:
@@ -7,52 +24,95 @@ steps:
     commands:
       - docker build -t fin-kit-ci:latest -f ci/Dockerfile .
     when:
-      path:
-        - "ci/Dockerfile"
+      - event: [push, pull_request]
+        path:
+          include:
+            - "ci/Dockerfile"
+            - "ci/build-deps.sh"
+      - event: manual
 
   check-lockfile:
     image: *image
     commands:
       - uv sync --locked
+    # build-image is filtered out unless the image inputs changed
+    depends_on:
+      - name: build-image
+        optional: true
 
   install-deps:
     image: *image
     commands:
-      - uv sync
+      - export CONAN_HOME="$PWD/build/conan-home"
+      - uv sync --locked
       - uv run conan profile detect --force
-      - uv run conan install . --build=missing -of=build
+      - *conan_install_release
     depends_on:
       - check-lockfile
 
   build-release:
     image: *image
     commands:
+      - export CONAN_HOME="$PWD/build/conan-home"
       - cmake --preset conan-release
-      - cmake --build build --config Release
+      - cmake --build --preset conan-release
     depends_on:
       - install-deps
 
   test:
     image: *image
     commands:
-      - ctest --test-dir build --output-on-failure
+      - ctest --preset conan-release --output-on-failure
     depends_on:
       - build-release
 
   lint:
     image: *image
     commands:
-      - uv sync
+      - uv sync --locked
       - uv run pre-commit run --all-files
     depends_on:
       - check-lockfile
 
+  python:
+    image: *image
+    commands:
+      - uv run python -m compileall -q conanfile.py adapters/mock adapters/lseg/ingest.py
+      - uvx ruff@0.14.10 check conanfile.py adapters/mock adapters/lseg/ingest.py
+    depends_on:
+      - check-lockfile
+
+  web-server:
+    image: *bun_image
+    commands:
+      - cd web/server
+      - bun install --frozen-lockfile
+      - bun run typecheck
+      - bun test
+    depends_on: []
+
+  # Depends on web-server: the dashboard type-checks against the server's router
+  web-dashboard:
+    image: *bun_image
+    commands:
+      - cd web/dashboard
+      - bun install --frozen-lockfile
+      - bun run typecheck
+      - bun run build
+    depends_on:
+      - web-server
+
+  # After test: conan install rewrites CMakeUserPresets.json, which the release
+  # steps read
   build-debug:
     image: *image
     commands:
+      - export CONAN_HOME="$PWD/build/conan-home"
+      - *conan_install_debug
       - cmake --preset conan-debug
-      - cmake --build build --config Debug
+      - cmake --build --preset conan-debug
     depends_on:
-      - install-deps
+      - test
     when:
-      branch: develop
+      - branch: develop
+        event: [push, pull_request, manual]

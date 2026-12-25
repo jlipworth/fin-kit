@@ -1,6 +1,6 @@
 # fin-kit Status
 
-Last updated: 2026-07-23
+Last updated: 2026-12-25
 
 > **Onboarding note:** this file is a project snapshot, not the authoritative
 > setup guide. For first-time setup, use [docs/SETUP.md](SETUP.md). For Redis,
@@ -10,36 +10,43 @@ Last updated: 2026-07-23
 ## Current State
 
 ### Build System
-- C++20 modules working with LLVM Clang 21
-- Conan for most deps (libpqxx, spdlog, nlohmann_json, tomlplusplus, eigen)
+- C++20 modules working with LLVM Clang 21+ and CMake 3.28+
+- Conan for most deps (libpqxx, redis-plus-plus, spdlog, tomlplusplus, eigen)
 - QuantLib 1.40 built from source with LLVM libc++ (ABI compatibility)
 - Boost headers from Homebrew/Linuxbrew (required by QuantLib)
 - Repo workflow uses `uv run conan ...`
 - Redis/Docker Desktop is required for dashboard and streaming workflows
-- 136 tests passing (10 DataStoreTest cases skipped without a live TimescaleDB)
+- Optional build settings: `FINKIT_NATIVE_ARCH`, `FINKIT_LTO`, `BUILD_TESTING`
 
-### Modules Implemented
+### Modules
+
+"Working" means the module's listed features are implemented; anything exported
+but not implemented is called out as a stub.
 
 | Module | Status | Partitions | Notes |
 |--------|--------|------------|-------|
 | `finkit.core` | Working | - | Path utils, logging |
-| `finkit.data` | Working | - | TOML config, TimescaleDB via libpqxx, DataStore |
-| `finkit.types` | **Complete** | - | Currency, Bond, FX, Position types |
-| `finkit.bootstrap` | **Complete** | - | SOFR curve, OIS, CB cut probabilities |
-| `finkit.basis` | **Complete** | bond, cip, index | Bond/CIP/Index futures basis |
-| `finkit.stats` | **Complete** | rolling, covariance, signals | Rolling stats, covariance matrices, signal analysis |
-| `finkit.valuation` | **Complete** | bond, swap | Bond/swap valuation with QuantLib |
+| `finkit.types` | Working | - | Currency, Bond, FX, rates types; option types are declared but unused |
+| `finkit.data` | Working | - | TOML/env config, TimescaleDB via libpqxx, DataStore |
+| `finkit.portfolio` | Working | - | Strict schema-v1 external holdings import |
+| `finkit.bootstrap` | Working, one stub | - | SOFR curve, OIS, Fed meeting probabilities. **Stub:** inflation curve |
+| `finkit.basis` | Partial | - | Bond futures and CIP basis. **Stubs:** index futures basis, ETF basis, delivery option values |
+| `finkit.stats` | Working | rolling, covariance, signals, returns | Rolling stats, covariance matrices, signal analysis, return metrics |
+| `finkit.valuation` | Working | bond, swap | Bond and OIS swap valuation with QuantLib |
 | `finkit.curves` | Working | - | Rate accessors, CIP utilities |
-| `finkit.analysis` | Working | - | Bond basket analysis, ranking |
-| `finkit.trading` | **Complete** | types, engine | Orders, fills, execution engine, bid/ask half-spread |
-| `finkit.risk` | **Complete** | types, engine, var, stress | Limits, pre-trade checks, active monitoring, VaR (historical/parametric/Monte Carlo) + expected shortfall, scenario stress testing, ADV liquidity limits, sector/currency concentration limits |
-| `finkit.backtest` | **Complete** | types, strategy, engine | Full backtest engine with strategies; look-ahead guard, listing/delisting universe with forced liquidation, borrow costs + hard-to-borrow |
-| `finkit.viz` | Placeholder | - | Terminal visualization |
+| `finkit.analysis` | Working | - | Bond basket analysis and ranking, QuantLib bond analytics; delivery option values are a stub |
+| `finkit.trading` | Working | types, engine | Orders, fills, execution engine, bid/ask half-spread |
+| `finkit.risk` | Working | types, engine, var, stress | Limits, pre-trade checks, active monitoring, VaR (historical/parametric/Monte Carlo) + expected shortfall, scenario stress testing, ADV liquidity limits, sector/currency concentration limits |
+| `finkit.backtest` | Working | types, strategy, engine | Full backtest engine with strategies; look-ahead guard, listing/delisting universe with forced liquidation, borrow costs + hard-to-borrow |
+| `finkit.viz` | Placeholder | - | No exported API yet |
+
+`apps/bond_basis` is also a placeholder: it links the libraries and prints a banner.
 
 ### Architecture
 - **6 calculation libraries**: bootstrap, basis, curves, analysis, valuation, stats
 - **3 frameworks**: trading, risk, backtest
-- **Proper separation**: Input data (read-only) vs Output data (written by frameworks)
+- **4 supporting modules**: core, types, data, portfolio (plus the viz placeholder)
+- **Storage is separate**: calculation libraries and frameworks do not import `finkit.data`; see the dependency graph in [architecture.md](architecture.md)
 - **Module partitions**: Large modules split by type for maintainability
 
 ### Documentation
@@ -50,7 +57,8 @@ Last updated: 2026-07-23
 - `docs/INPUT_REQUIREMENTS.md` - Data specs for all calculations
 
 ### Testing
-- 136 tests passing (core, data, curves, analysis, trading, risk, backtest, viz)
+- `ctest` reports the current count; no number is kept here because it goes stale
+- The `DataStoreTest` cases that need a live TimescaleDB are skipped without one
 - Backtest tests include: Portfolio, DataFeed, Engine, Strategy, full-engine
   integration (known P&L, order rejection, no-strategy runs), and realism
   behavior (look-ahead guard, listing/delisting forced liquidation, borrow

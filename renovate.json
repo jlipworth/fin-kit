@@ -5,30 +5,50 @@
   "packageRules": [
     {
       "description": "Group all C++ dependencies",
-      "matchManagers": ["regex"],
-      "matchFileNames": ["conanfile.py", "scripts/build-quantlib.sh", "CMakeLists.txt"],
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": [
+        "conanfile.py",
+        "scripts/build-quantlib.sh",
+        "ci/Dockerfile",
+        "ci/build-deps.sh",
+        "CMakeLists.txt"
+      ],
       "groupName": "C++ dependencies"
     }
   ],
 
-  "regexManagers": [
+  "customManagers": [
     {
-      "fileMatch": ["^conanfile\\.py$"],
+      "customType": "regex",
+      "description": "Conan requirements",
+      "managerFilePatterns": ["/^conanfile\\.py$/"],
       "matchStrings": [
         "self\\.requires\\(\"(?<depName>[^/]+)/(?<currentValue>[^\"]+)\"\\)"
       ],
       "datasourceTemplate": "conan"
     },
     {
-      "fileMatch": ["^scripts/build-quantlib\\.sh$"],
+      "customType": "regex",
+      "description": "QuantLib version, kept in step across local, CI and CMake pins",
+      "managerFilePatterns": [
+        "/^scripts/build-quantlib\\.sh$/",
+        "/^ci/build-deps\\.sh$/",
+        "/^ci/Dockerfile$/",
+        "/^CMakeLists\\.txt$/"
+      ],
       "matchStrings": [
-        "QUANTLIB_VERSION=\"?\\$\\{QUANTLIB_VERSION:-(?<currentValue>[^}]+)\\}"
+        "QUANTLIB_VERSION=\"?\\$\\{QUANTLIB_VERSION:-(?<currentValue>[^}]+)\\}",
+        "ENV QUANTLIB_VERSION=(?<currentValue>[\\d.]+)",
+        "find_package\\(QuantLib (?<currentValue>[\\d.]+)"
       ],
       "depNameTemplate": "lballabio/QuantLib",
-      "datasourceTemplate": "github-releases"
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
     },
     {
-      "fileMatch": ["^CMakeLists\\.txt$"],
+      "customType": "regex",
+      "description": "GoogleTest FetchContent tag",
+      "managerFilePatterns": ["/^CMakeLists\\.txt$/"],
       "matchStrings": [
         "GIT_TAG\\s+(?<currentValue>v[\\d.]+)"
       ],

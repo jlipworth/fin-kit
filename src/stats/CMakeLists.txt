@@ -13,8 +13,6 @@ target_sources(
 
 target_link_libraries(finkit_stats PUBLIC spdlog::spdlog Eigen3::Eigen)
 
-target_compile_definitions(finkit_stats PUBLIC SPDLOG_FMT_EXTERNAL)
-
 target_compile_features(finkit_stats PUBLIC cxx_std_20)
 
 add_library(finkit::stats ALIAS finkit_stats)

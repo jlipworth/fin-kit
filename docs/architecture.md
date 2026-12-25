@@ -9,9 +9,9 @@ fin-kit is a modular C++20 financial analysis toolkit designed for quantitative 
 > TimescaleDB, Docker Desktop, and WSL-backed local workflows use
 > [LOCAL_SERVICES.md](LOCAL_SERVICES.md).
 
-- **Zero-cost abstractions**: Performance-critical paths use compile-time polymorphism
+- **Swappable interfaces**: Execution, risk, strategies, and data feeds sit behind abstract interfaces
 - **Modularity**: Each component is independently buildable and testable
-- **Type safety**: Strong typing for financial concepts (prices, quantities, timestamps)
+- **Type safety**: Shared types for currencies, indices, bonds, and FX instruments (`finkit.types`)
 - **Separation of concerns**: Clear boundaries between data, calculations, and frameworks
 
 ## Design Principles
@@ -23,15 +23,14 @@ fin-kit is a modular C++20 financial analysis toolkit designed for quantitative 
 - Can be used standalone (CLI, notebooks)
 
 ### Frameworks Compose Modules
-- Load data from DataStore
-- Call calculation module functions
-- Write results to DataStore
+- `trading`, `risk`, and `backtest` build on `types` and each other; `risk` and `backtest` also use `stats`
+- They do not import `finkit.data`: callers load market data and pass it in (e.g. through `IDataFeed`)
 - No circular dependencies
 
 ### Conventions as Parameters
 - All calculations take conventions as parameters (day count, calendar, business day convention)
 - Never hardcoded locale or market assumptions
-- ConventionRegistry provides convenience lookups only
+- `get_convention()` in `finkit.types` provides convenience lookups only
 
 ### Outsource Math to Libraries
 The engines and frameworks are already complicated. Outsource all strong math (where mistakes could happen) to battle-tested libraries:
@@ -47,56 +46,61 @@ The engines and frameworks are already complicated. Outsource all strong math (w
 
 ## Module Dependency Graph
 
+Arrows point from a module to the modules it imports.
+
+```mermaid
+graph TD
+    viz --> backtest
+    backtest --> risk
+    backtest --> trading
+    backtest --> stats
+    backtest --> types
+    risk --> trading
+    risk --> stats
+    risk --> types
+    trading --> types
+    analysis --> basis
+    analysis --> types
+    curves --> basis
+    curves --> bootstrap
+    curves --> types
+    basis --> types
+    bootstrap --> types
+    valuation --> types
+    portfolio --> types
+    data --> core
 ```
-                          ┌───────────┐
-                          │    viz    │ <-- Reads output tables
-                          └─────┬─────┘
-                                │
-            ┌───────────────────┼───────────────────┐
-            │                   │                   │
-      ┌─────▼─────┐       ┌─────▼─────┐       ┌─────▼─────┐
-      │ backtest  │       │   risk    │       │  trading  │
-      └─────┬─────┘       └─────┬─────┘       └─────┬─────┘
-            │                   │                   │
-            └───────────────────┴───────────────────┘
-                                │
-     ┌──────────┬──────────┬────┴────┬──────────┬──────────┐
-     │          │          │         │          │          │
-┌────▼───┐ ┌────▼────┐ ┌───▼───┐ ┌───▼───┐ ┌────▼────┐ ┌───▼────┐
-│bootstrap│ │  basis  │ │curves │ │analysis│ │valuation│ │ stats  │
-└────┬───┘ └────┬────┘ └───┬───┘ └───┬───┘ └────┬────┘ └───┬────┘
-     │          │          │         │          │          │
-     └──────────┴──────────┴────┬────┴──────────┴──────────┘
-                                │
-                          ┌─────▼─────┐
-                          │   types   │
-                          └─────┬─────┘
-                                │
-                          ┌─────▼─────┐
-                          │   data    │
-                          └─────┬─────┘
-                                │
-                          ┌─────▼─────┐
-                          │   core    │
-                          └───────────┘
-```
+
+`core`, `types`, and `stats` import no other fin-kit module. `types` and `data`
+are independent of each other, and no calculation library or framework imports
+`data`.
+
+External libraries, by the modules that use them directly:
+
+| Library | Modules |
+|---------|---------|
+| QuantLib | `types`, `bootstrap`, `basis`, `valuation`, `curves`, `analysis`, `backtest` |
+| Eigen | `stats`, `valuation`, `risk` |
+| spdlog | `core`, `data`, `bootstrap`, `basis`, `valuation`, `curves`, `analysis` |
+| libpqxx, toml++ | `data` |
+| libuuid | `backtest` |
 
 ## Layer Architecture
 
 ### Layer 1: Foundation
 - **finkit.core**: Path utilities, logging
-
-### Layer 2: Data Access
-- **finkit.data**: Database connection, config loading
-  - DataStore: Unified read/write access to TimescaleDB (shared with Python repo)
-
-### Layer 3: Shared Types
 - **finkit.types**: Shared financial types
   - Currency, OvernightIndex enums
   - CurrencyConvention
   - FXSpot, FXForward, InterestRate, XCCYBasisSwap
   - Bond, FuturesContract, RepoRate
-  - OptionQuote, VolSurface
+  - OptionQuote, VolSurface (types only; no option models yet)
+
+### Layer 2: Data Access
+- **finkit.data**: Database connection, config loading (depends on `core` only)
+  - DataStore: Unified read/write access to TimescaleDB (shared with Python repo)
+
+### Layer 3: External Boundaries
 - **finkit.portfolio**: Versioned external portfolio snapshots
   - Strict `portfolio-feed` schema-v1 CSV validation
   - Account-grain holdings retained without conversion to trading positions
@@ -104,12 +108,16 @@ The engines and frameworks are already complicated. Outsource all strong math (w
 ### Layer 4: Calculation Libraries
 | Module | Purpose | Key Functions |
 |--------|---------|---------------|
-| `finkit.bootstrap` | Curve construction | `bootstrap_sofr_curve()`, `bootstrap_ois_curve()` |
-| `finkit.basis` | Basis calculations | `bond_basis()`, `index_future_basis()`, `cip_basis()` |
-| `finkit.stats` | Statistics | `rolling_stats()`, `covariance()`, `signal_analysis()` |
-| `finkit.valuation` | Fair value | `value_bond()`, `par_rate()`, `value_swap()` |
-| `finkit.curves` | Curve utilities | Rate accessors, CIP basis |
-| `finkit.analysis` | Bond analysis | Basket analysis, ranking |
+| `finkit.bootstrap` | Curve construction | `bootstrap_sofr_curve()`, `bootstrap_ois_curve()`, `calculate_fed_probability()` |
+| `finkit.basis` | Basis calculations | `analyze_basket()`, `calculate_cip_basis()` |
+| `finkit.stats` | Statistics | `rolling_stats()`, `calculate_covariance_matrix()`, `analyze_signal()`, `calculate_return_metrics()` |
+| `finkit.valuation` | Fair value | `value_bond()`, `calculate_z_spread()`, `value_ois_swap()`, `par_swap_rate()` |
+| `finkit.curves` | Curve utilities | Rate accessors (from `bootstrap`), CIP basis |
+| `finkit.analysis` | Bond analysis | `analyze_basket()`, `price_bond()`, `yield_from_price()` |
+
+Not implemented yet (these return empty or failed results and log a warning):
+index futures basis, ETF basis, and delivery option values in `basis`, and
+inflation curves in `bootstrap`.
 
 ### Layer 5: Frameworks
 | Module | Purpose | Description |
@@ -119,7 +127,7 @@ The engines and frameworks are already complicated. Outsource all strong math (w
 | `finkit.backtest` | Simulation | Strategy interface, portfolio, backtest engine |
 
 ### Layer 6: Presentation
-- **finkit.viz**: Terminal visualization, charts, reports
+- **finkit.viz**: Placeholder for terminal visualization, charts, and reports
 
 ## Module Descriptions
 
@@ -144,19 +152,20 @@ Shared financial types used across all modules:
 Curve construction:
 - SOFR OIS curve bootstrapping
 - Central bank cut probability calculation
-- Interpolation methods (log-linear, cubic spline)
+- Interpolation of discount factors (linear, log-linear, cubic)
 
 ### basis
 Basis and spread calculations:
 - **Bond basis**: Gross/net basis, implied repo, CTD identification
 - **CIP basis**: Cross-currency basis vs OIS
-- **Index futures basis**: Fair value vs market
+- **Index futures and ETF basis**: Stubs, not implemented
 
 ### stats
 Statistical functions:
 - Rolling statistics (mean, std, z-score, EWMA)
 - Covariance/correlation matrices
-- Signal analysis (IC, hit ratio, turnover)
+- Signal analysis (IC, autocorrelation, decay, stationarity)
+- Return metrics (Sharpe, Sortino, Calmar, drawdown)
 
 ### valuation
 Fair value calculations:
@@ -166,8 +175,8 @@ Fair value calculations:
 ### trading
 Order and execution management:
 - **Order/Fill types**: Market, limit, stop orders
-- **IExecutionEngine**: Swappable execution (backtest, paper, live)
-- **IFillModel**: CloseFill, NextBarOpen, VWAP models
+- **IExecutionEngine**: Swappable execution interface; `BacktestExecutionEngine` is the only implementation
+- **IFillModel**: `CloseFillModel`, `NextBarOpenFillModel`
 
 ### portfolio
 External portfolio ingestion boundary:
@@ -181,9 +190,10 @@ External portfolio ingestion boundary:
 
 ### risk
 Risk management framework:
-- **Pre-trade checks**: Position limits, concentration
+- **Pre-trade and post-trade checks**: Position, concentration, and liquidity limits
 - **Active monitoring**: Drawdown, exposure, VaR limits
-- **Breach policies**: Reject, reduce, liquidate, halt
+- **Breach policies**: Continue, reject, reduce, liquidate, halt
+- **VaR and stress**: Historical, parametric, and Monte Carlo VaR; scenario stress tests
 
 ### backtest
 Event-driven backtesting:
@@ -198,74 +208,125 @@ Visualization (placeholder):
 
 ## Threading Model
 
-- Single-threaded by default for deterministic backtests
-- Future: Parallel calculation support for independent computations
-- Lock-free queues for data ingestion
+- Single-threaded: backtests run deterministically on the calling thread
+- `DataStore` serializes access to its connection with a mutex, because
+  `pqxx::connection` is not thread-safe
+- QuantLib's evaluation date is a global singleton. Pricing on several threads
+  needs external synchronization, or a QuantLib built with
+  `QL_ENABLE_SESSIONS=ON` (see `scripts/build-quantlib.sh`)
+- Future: parallel calculation support for independent computations
 
 ## Memory Management
 
-- Arena allocators for temporary calculations
+- Standard containers and smart pointers with default allocators
 - PostgreSQL/TimescaleDB for persistent data storage
 - RAII throughout, no raw new/delete
 
 ## Error Handling
 
 - `std::optional` for absent values
-- Exceptions for unrecoverable errors only
-- Assertions for invariant violations
+- Result structs with `success` and `error_message` where a QuantLib calculation can fail
+- Exceptions for invalid external input (e.g. `SnapshotError`) and unrecoverable errors
 
 ## Data Flow
 
 ```
-Input Tables ──► Calculation Modules ──► Output Tables ──► Viz
-     │                   │                     │
-     │                   ▼                     │
-     │            Frameworks (backtest,        │
-     └───────────► risk, trading) ─────────────┘
+TimescaleDB ──► DataStore ──► caller ──► calculation libraries ──► results
+                    ▲           │
+                    │           └──────► backtest (IDataFeed) ──► results
+                    │                                                │
+                    └──────────── caller writes results ◄────────────┘
 ```
+
+The library does not wire these steps together: the application reads from
+`DataStore`, passes plain values to calculations and frameworks, and stores
+what it needs.
 
 ## Key Interfaces
 
+Abridged from the module sources; `[[nodiscard]]` and destructors are omitted.
+
 ### IInstrument
-Abstract instrument interface for asset-class agnostic design:
+Abstract instrument interface for asset-class agnostic design (`finkit.trading`):
 ```cpp
 class IInstrument {
     virtual auto symbol() const -> string = 0;
     virtual auto asset_class() const -> AssetClass = 0;
     virtual auto currency() const -> Currency = 0;
     virtual auto multiplier() const -> double = 0;
+    virtual auto tick_size() const -> double = 0;
+    virtual auto calculate_pnl(double entry_price, double exit_price, double quantity) const -> double = 0;
+    virtual auto notional_value(double price, double quantity) const -> double = 0;
 };
 ```
 
 ### IExecutionEngine
-Swappable execution:
+Swappable execution (`finkit.trading`):
 ```cpp
 class IExecutionEngine {
     virtual auto submit_order(const Order& order) -> OrderId = 0;
     virtual auto cancel_order(OrderId id) -> bool = 0;
+    virtual auto modify_order(OrderId id, optional<double> new_qty, optional<double> new_price) -> bool = 0;
+
+    virtual auto get_order(OrderId id) -> optional<Order> = 0;
+    virtual auto get_open_orders() -> vector<Order> = 0;
+    virtual auto get_open_orders(const string& symbol) -> vector<Order> = 0;
+    virtual auto get_fills(OrderId id) -> vector<Fill> = 0;
+    virtual auto is_connected() -> bool = 0;
+
+    // Called by the backtest engine
     virtual void on_bar(const BarEvent& bar) = 0;
+    virtual void set_time(Timestamp ts) = 0;
+    virtual auto get_pending_fills() -> vector<Fill> = 0;
 };
 ```
 
 ### IRiskEngine
-Bi-directional risk management:
+Bi-directional risk management (`finkit.risk`). It takes the read-only
+`IPortfolio` view, which `finkit.backtest`'s `Portfolio` implements:
 ```cpp
 class IRiskEngine {
-    // Mode 1: Pre-trade approval (trading engine asks)
-    virtual auto check_pre_trade(const Order&, const Portfolio&, const IFXRateProvider&) -> RiskCheckResult = 0;
+    // Mode 1: Pre/post-trade checks (trading engine asks)
+    virtual auto check_pre_trade(const Order&, const IPortfolio&, const IFXRateProvider&) -> RiskCheckResult = 0;
+    virtual auto check_post_trade(const Fill&, const IPortfolio&, const IFXRateProvider&) -> RiskCheckResult = 0;
 
     // Mode 2: Active monitoring (risk engine watches)
-    virtual auto monitor(const Portfolio&, const IFXRateProvider&, Timestamp) -> vector<RiskActionEvent> = 0;
+    virtual auto monitor(const IPortfolio&, const IFXRateProvider&, Timestamp now) -> vector<RiskActionEvent> = 0;
+
+    // Configuration, analytics, state
+    virtual void update_limits(const RiskLimits&) = 0;
+    virtual auto get_limits() const -> const RiskLimits& = 0;
+    virtual auto get_metrics(const IPortfolio&, const IFXRateProvider&) const -> RiskMetrics = 0;
+    virtual auto get_state() const -> PortfolioState = 0;
+    virtual auto is_symbol_locked(const string& symbol) const -> bool = 0;
+    virtual void reset_liquidation() {}
 };
 ```
 
 ### IStrategy
-User-implemented trading logic:
+User-implemented trading logic (`finkit.backtest`). Only `name`, `id`, and
+`on_bar` are required:
 ```cpp
 class IStrategy {
     virtual auto name() const -> string = 0;
+    virtual auto id() const -> string = 0;
+    virtual auto parameters() const -> map<string, string> { return {}; }
+
+    virtual void on_init(StrategyContext& ctx) {}
+    virtual void on_start(StrategyContext& ctx) {}
+    virtual void on_finish(StrategyContext& ctx) {}
+
     virtual void on_bar(const BarEvent& bar, StrategyContext& ctx) = 0;
+    virtual void on_tick(const TickEvent& tick, StrategyContext& ctx) {}
+
     virtual void on_fill(const Fill& fill, StrategyContext& ctx) {}
+    virtual void on_order_rejected(const Order& order, const string& reason, StrategyContext& ctx) {}
+    virtual void on_order_cancelled(const Order& order, const string& reason, StrategyContext& ctx) {}
+
+    virtual void on_risk_breach(const RiskBreachEvent& event, StrategyContext& ctx) {}
     virtual void on_risk_action(const RiskActionEvent& event, StrategyContext& ctx) {}
+
+    virtual void on_trading_day_start(const ql::Date& date, StrategyContext& ctx) {}
+    virtual void on_trading_day_end(const ql::Date& date, StrategyContext& ctx) {}
 };
 ```

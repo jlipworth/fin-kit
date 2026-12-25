@@ -15,6 +15,18 @@ set -euo pipefail
 #   ./scripts/build-quantlib.sh                    # Use auto-detected defaults
 #   QUANTLIB_VERSION=1.41 ./scripts/build-quantlib.sh  # Build specific version
 #   LLVM_PREFIX=/custom/llvm ./scripts/build-quantlib.sh  # Use custom LLVM path
+#   QL_NATIVE_ARCH=ON ./scripts/build-quantlib.sh      # Tune for this CPU (-march=native)
+#   QL_ENABLE_SESSIONS=ON ./scripts/build-quantlib.sh  # Per-session (thread-local) singletons
+#
+# QL_NATIVE_ARCH produces a library that may crash on other CPUs; pair it with
+# -DFINKIT_NATIVE_ARCH=ON in fin-kit. QL_ENABLE_SESSIONS gives each thread its
+# own Settings (evaluation date) and IndexManager, at a small lookup cost, so
+# every thread must set its own evaluation date.
+#
+# TROUBLESHOOTING (macOS 27 SDK with LLVM 22): "undeclared identifier 'DBL_MIN'"
+# comes from the SDK's math.h, which in C++20 mode includes libc++'s <float.h>
+# in a way that suppresses later includes of it. Build against an older SDK:
+#   SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ./scripts/build-quantlib.sh
 
 # Detect platform
 OS="$(uname -s)"
@@ -51,11 +63,27 @@ QUANTLIB_VERSION="${QUANTLIB_VERSION:-1.40}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-$HOME/.local/quantlib-llvm}"
 LLVM_PREFIX="${LLVM_PREFIX:-${DEFAULT_LLVM_PREFIX}}"
 JOBS="${JOBS:-$(get_cpu_count)}"
+QL_NATIVE_ARCH="${QL_NATIVE_ARCH:-OFF}"
+QL_ENABLE_SESSIONS="${QL_ENABLE_SESSIONS:-OFF}"
+
+for option in QL_NATIVE_ARCH QL_ENABLE_SESSIONS; do
+    case "${!option}" in
+        ON|OFF) ;;
+        *) echo "Error: ${option} must be ON or OFF (got '${!option}')"; exit 1 ;;
+    esac
+done
+
+CXX_FLAGS="-stdlib=libc++"
+if [[ "${QL_NATIVE_ARCH}" == "ON" ]]; then
+    CXX_FLAGS+=" -march=native"
+fi
 
 echo "=== Building QuantLib ${QUANTLIB_VERSION} with LLVM libc++ ==="
 echo "Install prefix: ${INSTALL_PREFIX}"
 echo "LLVM prefix: ${LLVM_PREFIX}"
 echo "Parallel jobs: ${JOBS}"
+echo "Native arch: ${QL_NATIVE_ARCH}"
+echo "Sessions: ${QL_ENABLE_SESSIONS}"
 
 # Check LLVM is installed
 if [[ ! -x "${LLVM_PREFIX}/bin/clang++" ]]; then
@@ -72,7 +100,7 @@ cd "${WORK_DIR}"
 
 # Download QuantLib
 echo "=== Downloading QuantLib ${QUANTLIB_VERSION} ==="
-curl -LO "https://github.com/lballabio/QuantLib/releases/download/v${QUANTLIB_VERSION}/QuantLib-${QUANTLIB_VERSION}.tar.gz"
+curl -fLO "https://github.com/lballabio/QuantLib/releases/download/v${QUANTLIB_VERSION}/QuantLib-${QUANTLIB_VERSION}.tar.gz"
 tar xzf "QuantLib-${QUANTLIB_VERSION}.tar.gz"
 cd "QuantLib-${QUANTLIB_VERSION}"
 
@@ -88,9 +116,10 @@ cmake .. -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="${INSTALL_PREFIX}" \
     -DCMAKE_CXX_STANDARD=20 \
-    -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+    -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" \
     -DCMAKE_EXE_LINKER_FLAGS="-L${LLVM_LIBCXX_PATH} -Wl,-rpath,${LLVM_LIBCXX_PATH}" \
     -DCMAKE_SHARED_LINKER_FLAGS="-L${LLVM_LIBCXX_PATH} -Wl,-rpath,${LLVM_LIBCXX_PATH}" \
+    -DQL_ENABLE_SESSIONS="${QL_ENABLE_SESSIONS}" \
     -DQL_BUILD_EXAMPLES=OFF \
     -DQL_BUILD_TEST_SUITE=OFF \
     -DQL_BUILD_BENCHMARK=OFF

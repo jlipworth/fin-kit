@@ -26,6 +26,9 @@ ctest --test-dir build/build/Release --output-on-failure
 ctest --test-dir build/build/Release -R <test_name> --output-on-failure
 ```
 
+CMake options: `-DFINKIT_NATIVE_ARCH=ON` (`-march=native`), `-DFINKIT_LTO=ON`
+(ThinLTO, Release), `-DBUILD_TESTING=OFF` (skip GoogleTest and `tests/`).
+
 ## Code Style
 
 - **Naming**: `snake_case` for functions/variables, `PascalCase` for types, `SCREAMING_CASE` for constants
@@ -44,12 +47,28 @@ using std::vector;
 
 ## Module Structure
 
-Module interface units are `.cppm` files:
-- `src/core/core.cppm` - Time series, datetime, numerics
-- `src/data/data.cppm` - Market data ingestion and storage (TimescaleDB via libpqxx)
-- `src/portfolio/portfolio.cppm` - Versioned external holdings snapshot import
-- `src/curves/curves.cppm` - Rate curve bootstrapping, CIP/CCY basis
-- `src/analysis/analysis.cppm` - Indicators, statistics, bond basis (QuantLib)
+Module interface units are `.cppm` files. Each directory under `src/` is one
+module, `finkit.<name>`, with its primary interface in `src/<name>/<name>.cppm`:
+
+| Module | Purpose | Imports |
+|--------|---------|---------|
+| `core` | Path expansion, logging setup | - |
+| `types` | Shared financial types (currencies, bonds, FX, rates) | - |
+| `data` | TOML/env config, TimescaleDB `DataStore` (libpqxx) | core |
+| `portfolio` | Versioned external holdings snapshot import | types |
+| `bootstrap` | SOFR/OIS curves, Fed meeting probabilities | types |
+| `basis` | Bond futures basis, CIP basis | types |
+| `stats` | Rolling stats, covariance, signals, return metrics | - |
+| `valuation` | Bond and OIS swap valuation | types |
+| `curves` | Rate accessors, CIP utilities | types, basis, bootstrap |
+| `analysis` | Bond basket analysis, QuantLib bond analytics | types, basis |
+| `trading` | Orders, fills, execution engine | types |
+| `risk` | Limits, monitoring, VaR, stress tests | types, trading, stats |
+| `backtest` | Event-driven backtest engine, strategies | types, trading, risk, stats |
+| `viz` | Placeholder, no exported API yet | backtest |
+
+`stats`, `valuation`, `trading`, `risk` and `backtest` are split into partitions
+(`<name>-<partition>.cppm`).
 
 ## Testing
 
