@@ -1,13 +1,16 @@
 import { useEffect, useRef } from "react";
 import { createChart, type IChartApi, type ISeriesApi, type LineData, type Time } from "lightweight-charts";
+import { mergeSeries, toSeriesPoint, type PricePoint, type SeriesPoint } from "../lib/series";
 
-export interface HistoryPoint {
-  price: string;
-  timestamp: number;
-}
+export type HistoryPoint = PricePoint;
+
+/** Live points kept while waiting for history, which may never arrive. */
+const MAX_BUFFERED_POINTS = 10_000;
+
+const toLineData = ({ time, value }: SeriesPoint): LineData<Time> => ({ time: time as Time, value });
 
 interface TreasuryChartProps {
-  latest: { price: string; timestamp: number } | undefined;
+  latest: PricePoint | undefined;
   history?: HistoryPoint[];
   label: string;
   dimmed?: boolean;
@@ -19,6 +22,7 @@ export function TreasuryChart({ latest, history, label, dimmed }: TreasuryChartP
   const seriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const lastTimeRef = useRef<number>(0);
   const historySeededRef = useRef(false);
+  const liveBufferRef = useRef<SeriesPoint[]>([]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -55,39 +59,41 @@ export function TreasuryChart({ latest, history, label, dimmed }: TreasuryChartP
     return () => {
       window.removeEventListener("resize", onResize);
       chart.remove();
+      // A remounted effect starts from an empty chart.
+      chartRef.current = null;
+      seriesRef.current = null;
+      lastTimeRef.current = 0;
+      historySeededRef.current = false;
+      liveBufferRef.current = [];
     };
   }, []);
 
-  // Seed the series once from tRPC history, if any arrives before live data.
+  // Seed the series once from tRPC history. Live points usually arrive first;
+  // setData() replaces them, so merge in the ones received so far.
   useEffect(() => {
     if (!history || historySeededRef.current || !seriesRef.current) return;
-    if (lastTimeRef.current > 0) return; // live updates already started
-    const points: LineData<Time>[] = [];
-    for (const p of [...history].sort((a, b) => a.timestamp - b.timestamp)) {
-      const time = Math.floor(p.timestamp / 1000);
-      const value = parseFloat(p.price);
-      if (!Number.isFinite(value) || time <= 0) continue;
-      if (points.length > 0 && (points[points.length - 1].time as number) === time) {
-        points[points.length - 1] = { time: time as Time, value };
-      } else {
-        points.push({ time: time as Time, value });
-      }
-    }
+    const points = mergeSeries(history, liveBufferRef.current);
     if (points.length > 0) {
-      seriesRef.current.setData(points);
-      lastTimeRef.current = points[points.length - 1].time as number;
+      seriesRef.current.setData(points.map(toLineData));
+      lastTimeRef.current = points[points.length - 1].time;
     }
     historySeededRef.current = true;
+    liveBufferRef.current = [];
   }, [history]);
 
   useEffect(() => {
     if (!latest || !seriesRef.current) return;
-    const time = Math.floor(latest.timestamp / 1000);
-    const value = parseFloat(latest.price);
+    const point = toSeriesPoint(latest);
     // series.update() throws on out-of-order times; skip stale points.
-    if (!Number.isFinite(value) || time < lastTimeRef.current) return;
-    seriesRef.current.update({ time: time as Time, value });
-    lastTimeRef.current = time;
+    if (!point || point.time < lastTimeRef.current) return;
+    seriesRef.current.update(toLineData(point));
+    lastTimeRef.current = point.time;
+
+    if (!historySeededRef.current) {
+      const buffer = liveBufferRef.current;
+      buffer.push(point);
+      if (buffer.length > MAX_BUFFERED_POINTS) buffer.shift();
+    }
   }, [latest]);
 
   return (

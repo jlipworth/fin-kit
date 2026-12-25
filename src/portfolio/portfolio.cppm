@@ -5,11 +5,13 @@ module;
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
-#include <istream>
+#include <functional>
+#include <ios>
 #include <optional>
-#include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -72,77 +74,107 @@ public:
 
 namespace detail {
 
-using Record = vector<string>;
+// Fields of every record, stored contiguously. The views point into the parsed
+// buffer, which must outlive the table and not be modified.
+struct CsvTable {
+    vector<string_view> fields;
+    vector<std::size_t> record_ends; // index into fields, one past each record
 
-auto read_csv(std::istream& input) -> vector<Record> {
-    vector<Record> records;
-    Record record;
-    string field;
-    bool in_quotes = false;
-    bool quote_closed = false;
-    bool saw_anything = false;
+    auto size() const -> std::size_t { return record_ends.size(); }
+    auto operator[](std::size_t record) const -> std::span<const string_view> {
+        const auto begin = record == 0 ? 0 : record_ends[record - 1];
+        return std::span{fields}.subspan(begin, record_ends[record] - begin);
+    }
+};
 
-    auto finish_field = [&] {
-        record.push_back(std::move(field));
-        field.clear();
-        quote_closed = false;
-    };
+auto read_file(const fs::path& path) -> string {
+    std::ifstream input{path, std::ios::binary};
+    if (!input) {
+        throw SnapshotError{"could not open portfolio snapshot " + path.string()};
+    }
+    // The size is only a hint: it is unavailable for pipes and may be stale.
+    std::error_code ec;
+    const auto size_hint = fs::file_size(path, ec);
+    string buffer(ec ? 0 : static_cast<std::size_t>(size_hint) + 1, '\0');
+    std::size_t used = 0;
+    while (input) {
+        if (used == buffer.size()) {
+            buffer.resize(std::max<std::size_t>(buffer.size() * 2, 64 * 1024));
+        }
+        input.read(buffer.data() + used, static_cast<std::streamsize>(buffer.size() - used));
+        used += static_cast<std::size_t>(input.gcount());
+    }
+    if (input.bad()) {
+        throw SnapshotError{"could not read portfolio snapshot " + path.string()};
+    }
+    buffer.resize(used);
+    return buffer;
+}
+
+// Parse RFC 4180 CSV in place: quoted fields are unescaped by compacting them
+// within the buffer, so no field needs its own allocation.
+auto parse_csv(string& buffer) -> CsvTable {
+    CsvTable table;
+    table.fields.reserve(COLUMNS_V1.size() * 64);
+    const auto size = buffer.size();
+    std::size_t pos = 0;
+
     auto finish_record = [&] {
-        finish_field();
-        records.push_back(std::move(record));
-        record.clear();
+        table.record_ends.push_back(table.fields.size());
     };
 
-    char ch{};
-    while (input.get(ch)) {
-        saw_anything = true;
-        if (in_quotes) {
-            if (ch == '"') {
-                if (input.peek() == '"') {
-                    input.get(ch);
-                    field.push_back('"');
-                } else {
-                    in_quotes = false;
-                    quote_closed = true;
+    while (pos < size) {
+        if (buffer[pos] == '"') {
+            const auto begin = ++pos;
+            auto out = begin;
+            while (true) {
+                if (pos == size) {
+                    throw SnapshotError{"unterminated quoted CSV field"};
                 }
-            } else {
-                field.push_back(ch);
+                const char ch = buffer[pos++];
+                if (ch == '"') {
+                    if (pos == size || buffer[pos] != '"') {
+                        break;
+                    }
+                    ++pos; // doubled quote: keep one
+                }
+                buffer[out++] = ch;
+            }
+            table.fields.emplace_back(buffer.data() + begin, out - begin);
+            if (pos < size && buffer[pos] != ',' && buffer[pos] != '\n' && buffer[pos] != '\r') {
+                throw SnapshotError{"unexpected character after closing CSV quote"};
+            }
+        } else {
+            const auto end = std::min(string_view{buffer}.find_first_of(",\n\r\"", pos), size);
+            if (end < size && buffer[end] == '"') {
+                throw SnapshotError{"unexpected quote in unquoted CSV field"};
+            }
+            table.fields.emplace_back(buffer.data() + pos, end - pos);
+            pos = end;
+        }
+
+        if (pos == size) {
+            finish_record(); // last record has no trailing newline
+            break;
+        }
+        const char delimiter = buffer[pos++];
+        if (delimiter == ',') {
+            if (pos == size) {
+                table.fields.emplace_back(); // trailing comma: one last empty field
+                finish_record();
             }
             continue;
         }
-
-        if (quote_closed && ch != ',' && ch != '\n' && ch != '\r') {
-            throw SnapshotError{"unexpected character after closing CSV quote"};
+        if (delimiter == '\r' && pos < size && buffer[pos] == '\n') {
+            ++pos;
         }
-        if (ch == '"') {
-            if (!field.empty()) {
-                throw SnapshotError{"unexpected quote in unquoted CSV field"};
-            }
-            in_quotes = true;
-        } else if (ch == ',') {
-            finish_field();
-        } else if (ch == '\n') {
-            finish_record();
-        } else if (ch == '\r') {
-            if (input.peek() == '\n') {
-                input.get(ch);
-            }
-            finish_record();
-        } else {
-            field.push_back(ch);
-        }
-    }
-
-    if (in_quotes) {
-        throw SnapshotError{"unterminated quoted CSV field"};
-    }
-    if (!record.empty() || !field.empty() || quote_closed) {
         finish_record();
     }
-    if (!saw_anything || records.empty()) {
+
+    if (table.size() == 0) {
         throw SnapshotError{"portfolio snapshot is empty"};
     }
-    return records;
+    return table;
 }
 
 auto parse_date(string_view value, string_view column,
@@ -201,17 +233,18 @@ auto parse_optional_number(string_view value, string_view column,
     return parse_number(value, column, row);
 }
 
-auto require_value(const string& value, string_view column, std::size_t row) -> string {
+auto require_value(string_view value, string_view column, std::size_t row) -> string_view {
     if (value.empty()) {
         throw SnapshotError{"row " + std::to_string(row) + ": missing " + string{column}};
     }
     return value;
 }
 
-auto parse_currency(const string& value, std::size_t row) -> Currency {
-    auto currency = finkit::types::string_to_currency(value);
+auto parse_currency(string_view value, std::size_t row) -> Currency {
+    auto currency = finkit::types::string_to_currency(string{value});
     if (!currency) {
-        throw SnapshotError{"row " + std::to_string(row) + ": unsupported currency " + value};
+        throw SnapshotError{"row " + std::to_string(row) + ": unsupported currency " +
+                            string{value}};
     }
     return *currency;
 }
@@ -230,13 +263,9 @@ auto same_optional_number(const optional<double>& lhs, const optional<double>& r
 } // namespace detail
 
 auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
-    std::ifstream input{path, std::ios::binary};
-    if (!input) {
-        throw SnapshotError{"could not open portfolio snapshot " + path.string()};
-    }
-
-    auto records = detail::read_csv(input);
-    const auto& header = records.front();
+    auto buffer = detail::read_file(path);
+    const auto records = detail::parse_csv(buffer);
+    const auto header = records[0];
     if (header.size() != COLUMNS_V1.size() ||
         !std::equal(header.begin(), header.end(), COLUMNS_V1.begin())) {
         throw SnapshotError{"portfolio snapshot header does not match schema version 1"};
@@ -247,13 +276,13 @@ auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
 
     vector<ExternalHoldingV1> holdings;
     holdings.reserve(records.size() - 1);
-    std::set<std::pair<string, string>> keys;
-    optional<std::pair<string, string>> previous_key;
+    using Key = std::pair<string_view, string_view>;
+    optional<Key> previous_key;
     optional<std::chrono::year_month_day> snapshot_date;
 
     for (std::size_t index = 1; index < records.size(); ++index) {
         const auto row_number = index + 1;
-        const auto& row = records[index];
+        const auto row = records[index];
         if (row.size() != COLUMNS_V1.size()) {
             throw SnapshotError{"row " + std::to_string(row_number) + ": expected " +
                                 std::to_string(COLUMNS_V1.size()) + " columns, found " +
@@ -261,7 +290,7 @@ auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
         }
         if (row[0] != SCHEMA_VERSION_V1) {
             throw SnapshotError{"row " + std::to_string(row_number) +
-                                ": unsupported schema version " + row[0]};
+                                ": unsupported schema version " + string{row[0]}};
         }
 
         auto as_of = detail::parse_date(row[1], "as_of", row_number);
@@ -280,7 +309,7 @@ auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
                 return AccountType::TaxFree;
             }
             throw SnapshotError{"row " + std::to_string(row_number) +
-                                ": unsupported account_type " + row[4]};
+                                ": unsupported account_type " + string{row[4]}};
         }();
         auto kind = [&] {
             if (row[5] == "security") {
@@ -290,16 +319,21 @@ auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
                 return HoldingKind::Cash;
             }
             throw SnapshotError{"row " + std::to_string(row_number) +
-                                ": unsupported holding kind " + row[5]};
+                                ": unsupported holding kind " + string{row[5]}};
         }();
 
-        auto key = std::pair{detail::require_value(row[2], "account_id", row_number),
-                             detail::require_value(row[6], "symbol", row_number)};
-        if (!keys.insert(key).second) {
-            throw SnapshotError{"row " + std::to_string(row_number) +
-                                ": duplicate account_id and symbol"};
-        }
-        if (previous_key && key < *previous_key) {
+        const Key key{detail::require_value(row[2], "account_id", row_number),
+                      detail::require_value(row[6], "symbol", row_number)};
+        // Accepted rows are strictly ascending, so only a row that is not above
+        // its predecessor can be a duplicate, and binary search finds it.
+        if (previous_key && key <= *previous_key) {
+            auto key_of = [](const ExternalHoldingV1& h) {
+                return Key{h.account_id, h.symbol};
+            };
+            if (std::ranges::binary_search(holdings, key, {}, key_of)) {
+                throw SnapshotError{"row " + std::to_string(row_number) +
+                                    ": duplicate account_id and symbol"};
+            }
             throw SnapshotError{"row " + std::to_string(row_number) +
                                 ": holdings are not ordered by account_id and symbol"};
         }
@@ -317,12 +351,12 @@ auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
 
         holdings.push_back(ExternalHoldingV1{
             .as_of = as_of,
-            .account_id = row[2],
-            .account_name = detail::require_value(row[3], "account_name", row_number),
+            .account_id = string{row[2]},
+            .account_name = string{detail::require_value(row[3], "account_name", row_number)},
             .account_type = account_type,
             .kind = kind,
-            .symbol = row[6],
-            .description = row[7],
+            .symbol = string{row[6]},
+            .description = string{row[7]},
             .quantity = detail::parse_optional_number(row[8], "quantity", row_number),
             .price = detail::parse_optional_number(row[9], "price", row_number),
             .priced_as_of = detail::parse_optional_date(row[10], "priced_as_of", row_number),
@@ -332,7 +366,7 @@ auto load_external_snapshot_v1(const fs::path& path) -> ExternalSnapshotV1 {
             .total_cost = total_cost,
             .adjusted_cost = adjusted_cost,
             .cost_basis = cost_basis,
-            .category = detail::require_value(row[16], "category", row_number),
+            .category = string{detail::require_value(row[16], "category", row_number)},
         });
     }
 

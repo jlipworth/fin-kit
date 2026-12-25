@@ -16,11 +16,11 @@ Usage:
 """
 
 import argparse
+import math
 import os
 import sys
 import time
 
-import pandas as pd
 import redis
 from lseg_toolkit.timeseries import LSEGDataClient
 
@@ -33,6 +33,65 @@ INSTRUMENTS = {
     "TY": "TYc1",  # 10Y T-Note
     "US": "USc1",  # 30Y T-Bond
 }
+
+
+def extract_price(row):
+    """Return the first finite of last trade / settle, or None.
+
+    NaN is the normal LSEG value when there's no last trade, and 0.0 must not
+    be treated as missing.
+    """
+    for field in ("TRDPRC_1", "SETTLE"):
+        try:
+            price = float(row.get(field))
+        except (TypeError, ValueError):
+            continue  # missing (None/NA) or non-numeric
+        if math.isfinite(price):
+            return price
+    return None
+
+
+def publish_snapshot(r, df, ts):
+    """Publish each instrument's price; return how many were published.
+
+    A bad value or Redis error for one instrument does not affect the others.
+    """
+    if df is None or df.empty or "Instrument" not in df.columns:
+        return 0
+
+    published = 0
+    for code, ric in INSTRUMENTS.items():
+        try:
+            # RICs live in the "Instrument" column, not the index
+            rows = df[df["Instrument"] == ric]
+            if rows.empty:
+                continue
+            price = extract_price(rows.iloc[-1])
+            if price is None:
+                continue
+            r.xadd(
+                f"market:futures:{code}",
+                {"price": str(price), "timestamp": str(ts)},
+                maxlen=MAXLEN,
+                approximate=True,
+            )
+            published += 1
+        except Exception as e:
+            print(f"[lseg-adapter] {code} publish error: {e}", file=sys.stderr)
+    return published
+
+
+def publish_heartbeat(r, ts):
+    """Publish a heartbeat, tolerating Redis errors."""
+    try:
+        r.xadd(
+            "heartbeat:lseg-adapter",
+            {"status": "ok", "timestamp": str(ts)},
+            maxlen=1000,
+            approximate=True,
+        )
+    except redis.RedisError as e:
+        print(f"[lseg-adapter] heartbeat error: {e}", file=sys.stderr)
 
 
 def main():
@@ -76,51 +135,19 @@ def main():
                     fields=["TRDPRC_1", "SETTLE", "HIGH_1", "LOW_1"],
                 )
 
-                if df is not None and not df.empty and "Instrument" in df.columns:
-                    for code, ric in INSTRUMENTS.items():
-                        # RICs live in the "Instrument" column, not the index
-                        rows = df[df["Instrument"] == ric]
-                        if rows.empty:
-                            continue
-                        row = rows.iloc[-1]
-
-                        # First non-NaN of last trade / settle; NaN is the
-                        # normal LSEG value when there's no last trade, and 0.0
-                        # must not be treated as missing.
-                        price = None
-                        for field in ("TRDPRC_1", "SETTLE"):
-                            val = row.get(field)
-                            if val is not None and pd.notna(val):
-                                price = float(val)
-                                break
-                        if price is None:
-                            continue
-
-                        stream_key = f"market:futures:{code}"
-                        r.xadd(
-                            stream_key,
-                            {"price": str(price), "timestamp": str(ts)},
-                            maxlen=MAXLEN,
-                            approximate=True,
-                        )
-
+                if publish_snapshot(r, df, ts) > 0:
+                    fetch_ok = True
                     seq += 1
                     if seq % 5 == 0:
                         print(f"[lseg-adapter] published {seq} snapshots")
-                fetch_ok = True
 
             except Exception as e:
                 print(f"[lseg-adapter] fetch error: {e}", file=sys.stderr)
 
-            # Heartbeat only when the feed is actually alive — a green dot on
+            # Heartbeat only when prices are actually flowing — a green dot on
             # the dashboard must not mask a dead LSEG session.
             if fetch_ok:
-                r.xadd(
-                    "heartbeat:lseg-adapter",
-                    {"status": "ok", "timestamp": str(ts)},
-                    maxlen=1000,
-                    approximate=True,
-                )
+                publish_heartbeat(r, ts)
 
             time.sleep(args.interval)
     except KeyboardInterrupt:

@@ -17,7 +17,9 @@ interface UseStreamResult {
 }
 
 export function useStream({ url, patterns }: UseStreamOptions): UseStreamResult {
-  const wsUrl = url || `ws://${window.location.host}/ws`;
+  // Browsers block ws: connections from pages served over https:.
+  const wsScheme = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = url || `${wsScheme}//${window.location.host}/ws`;
   const [connected, setConnected] = useState(false);
   const [latest, setLatest] = useState<Map<string, StreamMessage>>(new Map());
 
