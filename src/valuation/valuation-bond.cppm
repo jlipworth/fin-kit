@@ -60,11 +60,11 @@ struct BondValuation {
 /// Relative value metrics for bond ranking
 struct BondRelativeValue {
     string cusip;
-    double z_spread{0.0};          // Zero-volatility spread, in bps
+    double z_spread{0.0};          // Zero-volatility spread, in bps (already earned in carry)
     double oas{0.0};               // Option-adjusted spread (for callables)
-    double carry{0.0};             // Expected carry over the horizon, in price points
+    double carry{0.0};             // Return over repo at unchanged yield, in price points
     double roll_down{0.0};         // Roll-down return over the horizon, in price points
-    double score_bps{0.0};         // Z-spread + carry + roll-down, in annualized bps of price
+    double score_bps{0.0};         // Carry + roll-down, in annualized bps of the dirty price
     double rich_cheap_zscore{0.0}; // Relative to sector
     int rank{0};                   // 1 = most attractive, 0 = not ranked (failed)
 
@@ -130,6 +130,49 @@ void fill_yield_metrics(BondValuation& result, const ql::FixedRateBond& ql_bond)
     return result;
 }
 
+/// Valuation at a quoted clean price, with accrued interest from the bond's schedule
+[[nodiscard]] auto value_from_price(const string& cusip, const ql::FixedRateBond& ql_bond,
+                                    double clean_price,
+                                    const ql::Date& settlement_date) -> BondValuation {
+    if (!(clean_price > 0.0 && std::isfinite(clean_price))) {
+        throw std::invalid_argument("Bond has no positive finite market price");
+    }
+    BondValuation result;
+    result.cusip = cusip;
+    result.settlement_date = settlement_date;
+    result.clean_price = clean_price;
+    result.accrued_interest = ql_bond.accruedAmount(settlement_date);
+    result.dirty_price = clean_price + result.accrued_interest;
+    fill_yield_metrics(result, ql_bond);
+    return result;
+}
+
+/// See calculate_carry()
+[[nodiscard]] auto carry(const BondValuation& valuation, const ql::FixedRateBond& ql_bond,
+                         double repo_rate, int horizon_days) -> double {
+    const ql::Date horizon_date = valuation.settlement_date + horizon_days;
+    if (horizon_days < 0 || horizon_date >= ql_bond.maturityDate()) {
+        throw std::invalid_argument("Carry horizon must end before maturity");
+    }
+
+    double coupons = 0.0;
+    for (const auto& cashflow : ql_bond.cashflows()) {
+        if (cashflow->date() > valuation.settlement_date && cashflow->date() <= horizon_date) {
+            coupons += cashflow->amount();
+        }
+    }
+
+    // Both prices come from the yield, so the solver's tolerance cancels
+    const ql::InterestRate yield_rate(valuation.yield_to_maturity, yield_day_counter(),
+                                      ql::Compounded, ql::Semiannual);
+    const double price_change =
+        ql::BondFunctions::dirtyPrice(ql_bond, yield_rate, horizon_date) -
+        ql::BondFunctions::dirtyPrice(ql_bond, yield_rate, valuation.settlement_date);
+    const double financing =
+        valuation.dirty_price * repo_rate * static_cast<double>(horizon_days) / 360.0;
+    return price_change + coupons - financing;
+}
+
 [[nodiscard]] auto z_spread(double clean_price, const ql::FixedRateBond& ql_bond,
                             const ql::Handle<ql::YieldTermStructure>& discount_curve,
                             const ql::Date& settlement_date) -> double {
@@ -179,16 +222,8 @@ export namespace finkit::valuation {
                                          const ql::Date& settlement_date) -> BondValuation {
     try {
         const finkit::types::ScopedEvaluationDate evaluation_date(settlement_date);
-        const auto ql_bond = make_ql_bond(bond, settlement_date);
-
-        BondValuation result;
-        result.cusip = bond.cusip;
-        result.settlement_date = settlement_date;
-        result.clean_price = market_price;
-        result.accrued_interest = ql_bond.accruedAmount(settlement_date);
-        result.dirty_price = market_price + result.accrued_interest;
-        detail::fill_yield_metrics(result, ql_bond);
-        return result;
+        return detail::value_from_price(bond.cusip, make_ql_bond(bond, settlement_date),
+                                        market_price, settlement_date);
     } catch (const std::exception& e) {
         spdlog::warn("Bond valuation from price failed for {}: {}", bond.cusip, e.what());
         return detail::failed_valuation(bond, market_price, settlement_date, e);
@@ -209,18 +244,27 @@ export namespace finkit::valuation {
                             settlement_date);
 }
 
-/// Calculate expected carry for a bond
+/// Calculate expected carry for a bond: its return over repo at an unchanged yield
 ///
-/// Coupon income accrues on calendar days (ACT/365); the full price is financed at repo
-/// on ACT/360.
-/// @param bond Bond
+/// carry = Dirty(t + h, y) - Dirty(t, y) + Coupons in (t, t + h] - Dirty(t) x repo x h/360
+///
+/// where y is the yield at the bond's clean price. The price change includes the pull to
+/// par, so premium and discount bonds with the same yield carry the same per unit of price.
+/// Accrued interest comes from the bond's schedule. Coupons are not reinvested.
+/// @param bond Bond with market clean price
 /// @param repo_rate Financing rate (decimal)
+/// @param settlement_date Settlement date
 /// @param horizon_days Horizon in days
 /// @return Expected carry in price points
-[[nodiscard]] auto calculate_carry(const Bond& bond, double repo_rate, int horizon_days) -> double {
-    const double daily_coupon = bond.coupon * 100.0 / 365.0;
-    const double daily_financing = bond.full_price() * repo_rate / 360.0;
-    return static_cast<double>(horizon_days) * (daily_coupon - daily_financing);
+/// @throws std::exception if the price is unusable, or the horizon is negative or reaches
+///         maturity
+[[nodiscard]] auto calculate_carry(const Bond& bond, double repo_rate,
+                                   const ql::Date& settlement_date, int horizon_days) -> double {
+    const finkit::types::ScopedEvaluationDate evaluation_date(settlement_date);
+    const auto ql_bond = make_ql_bond(bond, settlement_date);
+    const auto valuation =
+        detail::value_from_price(bond.cusip, ql_bond, bond.clean_price, settlement_date);
+    return detail::carry(valuation, ql_bond, repo_rate, horizon_days);
 }
 
 /// Calculate roll-down return on an unchanged curve
@@ -233,17 +277,22 @@ export namespace finkit::valuation {
 /// @param curve Yield curve
 /// @param horizon_days Roll horizon
 /// @return Expected roll-down in price points
-/// @throws std::exception if the valuation failed, the horizon is negative or reaches
-///         maturity, or the curve does not cover the maturity
+/// @throws std::exception if the valuation failed or has no settlement date, the horizon is
+///         negative or reaches maturity, or the curve does not cover the maturity
 [[nodiscard]] auto calculate_roll_down(const BondValuation& valuation, const ql::Date& maturity,
                                        const ql::Handle<ql::YieldTermStructure>& curve,
                                        int horizon_days) -> double {
     if (!valuation.success) {
         throw std::invalid_argument("Roll-down requires a successful bond valuation");
     }
+    if (valuation.settlement_date == ql::Date()) {
+        throw std::invalid_argument("Roll-down requires a settlement date");
+    }
     if (horizon_days < 0 || maturity - horizon_days <= valuation.settlement_date) {
         throw std::invalid_argument("Roll-down horizon must end before maturity");
     }
+    // The reference date of a curve can follow the evaluation date
+    const finkit::types::ScopedEvaluationDate evaluation_date(valuation.settlement_date);
 
     // ACT/365F rather than ACT/ACT (Bond), which rounds long periods to whole months and
     // would swamp the small rate difference
@@ -256,10 +305,14 @@ export namespace finkit::valuation {
 
 /// Rank bonds by relative value
 ///
-/// Bonds are scored by z-spread + carry + roll-down. The z-spread is already an annualized
-/// yield pickup in bps, so carry and roll-down over the 30-day horizon are converted from
-/// price points to annualized bps of the full price before adding.
-/// @param bonds Vector of bonds with prices
+/// Bonds are scored by their expected return over repo on an unchanged curve: carry plus
+/// roll-down over a 30-day horizon, in annualized bps of the dirty price. The z-spread is
+/// reported and drives `rich_cheap_zscore`, but is not added to the score: carry is earned
+/// at the market yield, which already includes it.
+///
+/// Every measure uses the market clean price with accrued interest from the bond's
+/// schedule; `accrued_interest` and a cached `dirty_price` are ignored.
+/// @param bonds Vector of bonds with market clean prices
 /// @param discount_curve Discount curve for valuation
 /// @param settlement_date Settlement date
 /// @param repo_rate Repo rate for carry calculation
@@ -272,7 +325,6 @@ export namespace finkit::valuation {
     constexpr int horizon_days = 30;
 
     const finkit::types::ScopedEvaluationDate evaluation_date(settlement_date);
-    const auto engine = ql::ext::make_shared<ql::DiscountingBondEngine>(discount_curve);
 
     vector<BondRelativeValue> results;
     results.reserve(bonds.size());
@@ -281,22 +333,18 @@ export namespace finkit::valuation {
         BondRelativeValue rv;
         rv.cusip = bond.cusip;
         try {
-            const double full_price = bond.full_price();
-            if (!(full_price > 0.0)) {
-                throw std::invalid_argument("Bond has no positive market price");
-            }
-
-            auto ql_bond = make_ql_bond(bond, settlement_date);
+            const auto ql_bond = make_ql_bond(bond, settlement_date);
+            const auto valuation =
+                detail::value_from_price(bond.cusip, ql_bond, bond.clean_price, settlement_date);
             rv.z_spread =
                 detail::z_spread(bond.clean_price, ql_bond, discount_curve, settlement_date);
-            rv.carry = calculate_carry(bond, repo_rate, horizon_days);
-
-            const auto valuation = detail::value_bond(bond.cusip, ql_bond, engine, settlement_date);
+            rv.carry = detail::carry(valuation, ql_bond, repo_rate, horizon_days);
             rv.roll_down =
                 calculate_roll_down(valuation, bond.maturity, discount_curve, horizon_days);
 
-            const double points_to_annual_bps = 10000.0 / full_price * (365.0 / horizon_days);
-            rv.score_bps = rv.z_spread + (rv.carry + rv.roll_down) * points_to_annual_bps;
+            const double points_to_annual_bps =
+                10000.0 / valuation.dirty_price * (365.0 / horizon_days);
+            rv.score_bps = (rv.carry + rv.roll_down) * points_to_annual_bps;
             if (!std::isfinite(rv.score_bps)) {
                 throw std::invalid_argument("Non-finite relative value score");
             }

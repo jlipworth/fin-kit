@@ -138,7 +138,8 @@ struct CurrencyConvention {
 // ============================================================================
 
 /// Sets the global QuantLib evaluation date for the current scope and restores
-/// the previous one on exit, including when an exception unwinds.
+/// the previous one on exit, including when an exception unwinds. If an observer rejects
+/// the new date, the constructor restores the previous one before rethrowing.
 ///
 /// A previously unset (floating "today") date is restored as unset instead of
 /// being pinned. The setting is process-wide, so concurrent pricing still needs
@@ -148,21 +149,19 @@ public:
     explicit ScopedEvaluationDate(const ql::Date& target)
         : previous_(ql::Settings::instance().evaluationDate().value()) {
         // Writing notifies every live QuantLib observer, so skip no-op writes
-        if (previous_ != target) {
+        if (previous_ == target) {
+            return;
+        }
+        try {
             ql::Settings::instance().evaluationDate() = target;
+        } catch (...) {
+            // The destructor of a partially constructed guard never runs
+            restore();
+            throw;
         }
     }
 
-    ~ScopedEvaluationDate() {
-        try {
-            if (ql::Settings::instance().evaluationDate().value() != previous_) {
-                ql::Settings::instance().evaluationDate() = previous_;
-            }
-        } catch (...) { // NOLINT(bugprone-empty-catch)
-            // The date is stored before observers are notified; an observer that
-            // fails to update must not terminate the program from a destructor.
-        }
-    }
+    ~ScopedEvaluationDate() { restore(); }
 
     ScopedEvaluationDate(const ScopedEvaluationDate&) = delete;
     auto operator=(const ScopedEvaluationDate&) -> ScopedEvaluationDate& = delete;
@@ -170,6 +169,17 @@ public:
     auto operator=(ScopedEvaluationDate&&) -> ScopedEvaluationDate& = delete;
 
 private:
+    void restore() noexcept {
+        try {
+            if (ql::Settings::instance().evaluationDate().value() != previous_) {
+                ql::Settings::instance().evaluationDate() = previous_;
+            }
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // The date is stored before observers are notified, so it is restored even
+            // if one of them fails to update.
+        }
+    }
+
     ql::Date previous_;
 };
 
@@ -179,8 +189,10 @@ private:
 /// maturity is a month-end. Accrual starts at `issue_date`; if that is unset, it
 /// starts at the last regular coupon date on or before `as_of`.
 /// `first_coupon_date` is honored when it lies between issue and maturity, which
-/// is what distinguishes a long first coupon from a short one. Throws if the bond has
-/// matured by `as_of`, or if neither `issue_date` nor `as_of` is set.
+/// is what distinguishes a long first coupon from a short one. It is ignored without an
+/// `issue_date`, since the synthesized accrual start is always a regular coupon date.
+/// Throws if the bond has matured by `as_of`, or if neither `issue_date` nor `as_of` is
+/// set.
 [[nodiscard]] auto make_treasury_bond(double coupon, const ql::Date& maturity,
                                       const ql::Date& issue_date, const ql::Date& first_coupon_date,
                                       const ql::Date& as_of) -> ql::FixedRateBond {
@@ -209,8 +221,8 @@ private:
         } while (effective > as_of);
     }
 
-    const bool has_first_coupon =
-        first_coupon_date != unset && first_coupon_date > effective && first_coupon_date < maturity;
+    const bool has_first_coupon = issue_date != unset && first_coupon_date != unset &&
+                                  first_coupon_date > issue_date && first_coupon_date < maturity;
 
     ql::Schedule schedule(effective, maturity, ql::Period(ql::Semiannual), calendar, ql::Unadjusted,
                           ql::Unadjusted, ql::DateGeneration::Backward, end_of_month,
@@ -338,7 +350,7 @@ struct InterestRate {
     double rate_mid{0.0};
     double rate_bid{0.0};
     double rate_ask{0.0};
-    ql::DayCounter day_count;
+    ql::DayCounter day_count; // Empty: the currency's standard convention
     enum class Type { OIS, Repo, Deposit, LIBOR } rate_type{Type::OIS};
     ql::Date as_of;
 };
@@ -511,9 +523,9 @@ struct BasisResult {
     double net_basis_32nds{0.0};   // Net basis in 32nds
 
     // Repo and carry
-    double implied_repo{0.0};  // Implied repo rate (annualized)
+    double implied_repo{0.0};  // Break-even financing rate (ACT/360), independent of repo_rate
     double carry{0.0};         // Coupon carry minus financing to delivery
-    double coupon_income{0.0}; // Interim coupons, reinvested to delivery
+    double coupon_income{0.0}; // Interim coupons, reinvested to delivery at repo_rate
 
     // Invoice calculation
     double invoice_price{0.0}; // Futures x CF + Accrued at delivery
@@ -524,7 +536,7 @@ struct BasisResult {
 
     // Risk metrics
     optional<double> basis_dv01;  // DV01 of basis position
-    optional<double> hedge_ratio; // Futures per $1M cash
+    optional<double> hedge_ratio; // Futures contracts per $1M face of the cash bond
 };
 
 struct DeliverableBasket {
@@ -559,7 +571,7 @@ struct CIPBasisResult {
     string tenor;
     ql::Date start_date;
     ql::Date end_date;
-    double year_fraction{0.0}; // Quote currency day count
+    double year_fraction{0.0}; // On the quote rate's day count
 
     // Input rates used
     double fx_spot{0.0};

@@ -15,23 +15,53 @@ The `finkit.basis` module provides analytical tools for:
 
 ```cpp
 auto conversion_factor(double coupon, const ql::Date& maturity,
-                       const ql::Date& delivery_date) -> double;
+                       const ql::Date& delivery_date,
+                       TreasuryFuturesProduct product = TreasuryFuturesProduct::TY) -> double;
 ```
 
-CME conversion factor assuming 6% yield, semiannual compounding. Rounds
-maturity to nearest quarter per CME specifications.
+CME conversion factor assuming 6% yield, semiannual compounding. Time to
+maturity runs from the first day of the delivery month and is rounded down to
+the month for TU and FV, or to the quarter for TY, TN, US and WN. Returns the
+unrounded factor (CME publishes four decimals), or 0.0 if the bond has matured
+by `delivery_date`.
 
 ### Basis Calculations
 
 ```cpp
 auto gross_basis(const Bond& bond, const FuturesContract& futures, double cf) -> double;
-auto to_32nds(double decimal_price) -> double;
+constexpr auto to_32nds(double decimal_price) noexcept -> double;
+auto accrued_interest_at(const Bond& bond, const ql::Date& date) -> double;
+auto interim_coupon_income(const Bond& bond, const ql::Date& settle_date,
+                           const ql::Date& delivery_date,
+                           double reinvestment_rate = 0.0) -> double;
 auto implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
                        const ql::Date& settle_date, const ql::Date& delivery_date,
-                       double accrued_at_delivery = 0.0) -> double;
+                       optional<double> accrued_at_delivery = std::nullopt) -> double;
 auto carry_cost(const Bond& bond, double repo_rate, const ql::Date& settle_date,
-                const ql::Date& delivery_date, double interim_coupon = 0.0) -> double;
+                const ql::Date& delivery_date,
+                optional<double> interim_coupons = std::nullopt,
+                optional<double> accrued_at_delivery = std::nullopt) -> double;
 ```
+
+Accrued interest and interim coupons come from the bond's coupon schedule unless
+supplied. Coupons count when paid after settlement, up to and including delivery.
+
+**Implied repo** is the rate `r` (simple, ACT/360) at which cash-and-carry breaks
+even. The purchase price `P` is financed for `d` days, and each coupon `C_i` is
+reinvested at the same rate for the `d_i` days between its payment and delivery:
+
+```
+P x (1 + r x d/360) = I + sum(C_i x (1 + r x d_i/360))
+r = (I + sum(C_i) - P) / (P x d/360 - sum(C_i x d_i/360))
+I = Futures x CF + Accrued at delivery
+```
+
+It takes no market repo rate, so it can be compared with one. It returns 0.0
+when delivery is not after settlement or the prices are unusable.
+
+**Carry** is coupon carry minus financing, positive when the position earns more
+than it costs. Interim coupons are reinvested at `repo_rate`. Net basis = gross
+basis - carry, and is zero exactly when implied repo equals `repo_rate`.
 
 ### Basket Analysis
 
@@ -44,6 +74,17 @@ Analyzes all deliverable bonds for a futures contract:
 - Calculates gross basis, net basis (BNOC), implied repo for each bond
 - Ranks by net basis to determine CTD (cheapest-to-deliver)
 - Provides summary statistics (min/max/avg net basis)
+- Reports `hedge_ratio`, the futures contracts per $1M face of the cash bond:
+  `CF x $1M / contract face`. This is a DV01 hedge for the CTD and an
+  approximation for other bonds. The contract face is `futures.notional`, or the
+  product's standard size ($200k for TU, $100k otherwise) if that is unset
+
+Delivery is assumed on the first delivery day, or on `settle_date` if later.
+`repo_rate` drives carry and net basis, but not implied repo.
+
+Bonds that have matured by delivery, or whose clean or full price is not positive
+and finite, are listed in `skipped_cusips` and not ranked. If the futures price is
+not positive and finite, every bond is skipped and `ctd_cusip` is empty.
 
 ## CIP Basis
 
@@ -60,9 +101,21 @@ auto calculate_cip_basis(const FXSwap& swap, const InterestRate& rate_base,
 
 Returns `CIPBasisResult` with:
 - `theoretical_forward` - CIP-implied forward rate
-- `cip_basis_bps` - Deviation from CIP in basis points
-- `basis_bid`, `basis_ask` - Transaction-cost adjusted basis
+- `cip_basis_bps` - Implied minus actual quote-currency rate, in basis points
+- `basis_bid`, `basis_ask` - Transaction-cost adjusted basis. An arbitrage exists
+  when `basis_bid > 0` or `basis_ask < 0`
 - `is_exploitable`, `arb_direction`, `arb_pnl_per_million`
+- `is_valid` - False when the inputs cannot define a basis. All measures are then 0.0
+
+Each rate accrues on its own `day_count`, or on its currency's convention if that
+is empty.
+
+Bid, ask and mid must all be populated. A result is invalid when:
+- any spot, forward or rate field is NaN or infinite
+- an FX quote is not positive, or any quote is crossed (bid > ask)
+- the tenor is not positive, or `1 + r x t <= 0` for a base rate
+- `forward.base`/`forward.quote` differ from the spot's, or `rate_base.currency`/
+  `rate_quote.currency` differ from the pair's
 
 ### G10 Cross-Section
 
@@ -74,8 +127,10 @@ auto analyze_g10_basis(const ql::Date& as_of, const string& tenor,
                        const InterestRate& usd_rate) -> G10BasisSnapshot;
 ```
 
-Analyzes CIP basis across all G10/USD pairs, identifying richest/cheapest
-pairs and calculating dispersion.
+Analyzes CIP basis across the nine G10/USD pairs (EUR, GBP, JPY, CHF, AUD, CAD,
+NZD, NOK and SEK), identifying richest/cheapest pairs and calculating dispersion.
+Every pair is quoted as USD per unit of the other currency, including JPY. Pairs
+with missing or invalid quotes are left out.
 
 ### Cross-Currency Funding
 
@@ -83,6 +138,10 @@ pairs and calculating dispersion.
 auto implied_funding_rate(const XCCYBasisSwap& xccy,
                           double domestic_ois_rate) -> double;
 ```
+
+Cost of synthetic quote-currency (USD) funding: `domestic_ois_rate - basis` when
+the spread is on the base leg, `domestic_ois_rate + basis` when it is on the quote
+leg.
 
 ## Stub Functions
 
@@ -111,19 +170,28 @@ FuturesContract ty_future{.code = "TYH5", .product = TreasuryFuturesProduct::TY,
 vector<Bond> deliverables = { /* ... */ };
 auto basket = analyze_basket(ty_future, deliverables, settle_date, 0.05);
 
-// CTD is first bond (lowest net basis)
-auto& ctd = basket.bonds[0];
-double net_basis_32nds = ctd.net_basis_32nds;
-double implied_repo = ctd.implied_repo;
+// CTD is first bond (lowest net basis); empty if nothing could be analyzed
+if (!basket.bonds.empty()) {
+    const auto& ctd = basket.bonds[0];
+    double net_basis_32nds = ctd.net_basis_32nds;
+    double implied_repo = ctd.implied_repo;
+}
 
-// CIP basis
-FXSpot eurusd{.base = Currency::EUR, .quote = Currency::USD, .mid = 1.0850, /* ... */};
-FXForward fwd{.tenor = "3M", .outright_mid = 1.0875, /* ... */};
-InterestRate eur_rate{.currency = Currency::EUR, .rate_mid = 0.035, /* ... */};
-InterestRate usd_rate{.currency = Currency::USD, .rate_mid = 0.05, /* ... */};
+// CIP basis: bid, ask, mid, dates and currencies are all required
+FXSpot eurusd{.base = Currency::EUR, .quote = Currency::USD,
+              .mid = 1.0850, .bid = 1.0849, .ask = 1.0851, .spot_date = spot_date};
+FXForward fwd{.base = Currency::EUR, .quote = Currency::USD, .tenor = "3M",
+              .outright_mid = 1.0891, .outright_bid = 1.0889, .outright_ask = 1.0893,
+              .value_date = forward_date};
+InterestRate eur_rate{.currency = Currency::EUR, .tenor = "3M",
+                      .rate_mid = 0.035, .rate_bid = 0.0349, .rate_ask = 0.0351};
+InterestRate usd_rate{.currency = Currency::USD, .tenor = "3M",
+                      .rate_mid = 0.05, .rate_bid = 0.0499, .rate_ask = 0.0501};
 
 auto cip = calculate_cip_basis(eurusd, fwd, eur_rate, usd_rate);
-// cip.cip_basis_bps shows deviation from parity
+if (cip.is_valid) {
+    // cip.cip_basis_bps shows deviation from parity
+}
 ```
 
 ## Related

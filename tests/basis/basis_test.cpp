@@ -1,8 +1,10 @@
 #include <cmath>
+#include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <ql/quantlib.hpp>
 #include <string>
+#include <utility>
 #include <vector>
 
 import finkit.basis;
@@ -91,6 +93,9 @@ TEST(ConversionFactorTest, MaturedBondIsNotDeliverable) {
 // Treasury basis
 // ============================================================================
 
+constexpr double nan = std::numeric_limits<double>::quiet_NaN();
+constexpr double infinity = std::numeric_limits<double>::infinity();
+
 const ql::Date settle(1, ql::August, 2025);
 const ql::Date delivery(1, ql::September, 2025);
 constexpr double repo = 0.045;
@@ -163,9 +168,45 @@ TEST(TreasuryBasisTest, ImpliedRepoMatchesCashAndCarryLedger) {
     const auto futures = make_futures();
     const double cf = 0.87;
     const double paid = bond.clean_price + bond.accrued_interest;
-    const double received = futures.price * cf + 2.0 * 17.0 / 184.0 + 2.0;
-    EXPECT_NEAR(implied_repo_rate(bond, futures, cf, settle, delivery),
-                (received / paid - 1.0) * 360.0 / 31.0, 1e-12);
+    const double invoice = futures.price * cf + 2.0 * 17.0 / 184.0;
+
+    // Finance the purchase for 31 days and invest the 15 Aug coupon for 17, both at the
+    // implied repo rate: the trade must break even exactly
+    const double r = implied_repo_rate(bond, futures, cf, settle, delivery);
+    EXPECT_NEAR(paid * (1.0 + r * 31.0 / 360.0), invoice + 2.0 * (1.0 + r * 17.0 / 360.0), 1e-12);
+    EXPECT_NEAR(r, (invoice + 2.0 - paid) / (paid * 31.0 / 360.0 - 2.0 * 17.0 / 360.0), 1e-12);
+}
+
+TEST(TreasuryBasisTest, ImpliedRepoBreaksEvenWithSeveralCoupons) {
+    const auto bond = make_bond();
+    const auto futures = make_futures();
+    const double cf = 0.87;
+    const ql::Date far_delivery(1, ql::March, 2026); // After the Aug 2025 and Feb 2026 coupons
+    const double r = implied_repo_rate(bond, futures, cf, settle, far_delivery);
+    const auto grow = [&](const ql::Date& from) {
+        return 1.0 + r * (far_delivery - from) / 360.0;
+    };
+    EXPECT_NEAR(bond.full_price() * grow(settle),
+                futures.price * cf + accrued_interest_at(bond, far_delivery) +
+                    2.0 * grow(ql::Date(15, ql::August, 2025)) +
+                    2.0 * grow(ql::Date(15, ql::February, 2026)),
+                1e-12);
+}
+
+TEST(TreasuryBasisTest, BasketImpliedRepoIgnoresTheFinancingRate) {
+    const auto bond = make_bond();
+    const auto futures = make_futures();
+    const auto reference = analyze_basket(futures, {bond}, settle, 0.0);
+    ASSERT_EQ(reference.bonds.size(), 1U);
+    EXPECT_DOUBLE_EQ(
+        reference.bonds[0].implied_repo,
+        implied_repo_rate(bond, futures, reference.bonds[0].conversion_factor, settle, delivery));
+    for (const double rate : {-0.01, 0.045, 0.25}) {
+        const auto basket = analyze_basket(futures, {bond}, settle, rate);
+        ASSERT_EQ(basket.bonds.size(), 1U);
+        EXPECT_DOUBLE_EQ(basket.bonds[0].implied_repo, reference.bonds[0].implied_repo) << rate;
+        EXPECT_DOUBLE_EQ(basket.ctd_implied_repo, reference.ctd_implied_repo) << rate;
+    }
 }
 
 TEST(TreasuryBasisTest, ImpliedRepoGuards) {
@@ -176,8 +217,11 @@ TEST(TreasuryBasisTest, ImpliedRepoGuards) {
     bond.clean_price = 0.0;
     bond.accrued_interest = 0.0;
     EXPECT_EQ(implied_repo_rate(bond, futures, 0.87, settle, delivery), 0.0);
-    bond.clean_price = -5.0;
-    EXPECT_EQ(implied_repo_rate(bond, futures, 0.87, settle, delivery), 0.0);
+    for (const double price : {-5.0, nan, infinity}) {
+        bond.clean_price = price;
+        EXPECT_EQ(implied_repo_rate(bond, futures, 0.87, settle, delivery), 0.0) << price;
+    }
+    EXPECT_EQ(implied_repo_rate(make_bond(), make_futures(nan), 0.87, settle, delivery), 0.0);
 }
 
 // Zero net basis and implied repo equal to actual repo are the same no-arbitrage condition
@@ -249,6 +293,54 @@ TEST(TreasuryBasisTest, BasketSkipsUnusableBonds) {
     EXPECT_EQ(basket.ctd_cusip, "GOOD");
     EXPECT_EQ(basket.skipped_cusips, (std::vector<std::string>{"MATURED", "NAN"}));
     EXPECT_DOUBLE_EQ(basket.avg_net_basis, basket.bonds[0].net_basis);
+}
+
+TEST(TreasuryBasisTest, UnpricedBondsCannotBeCheapestToDeliver) {
+    std::vector<Bond> bonds = {make_bond("GOOD")};
+    std::vector<std::string> expected_skips;
+    for (const double price : {0.0, -1.0, nan, infinity}) {
+        bonds.push_back(make_bond("CLEAN" + std::to_string(bonds.size()), price));
+        expected_skips.push_back(bonds.back().cusip);
+    }
+    for (const double price : {0.0, -1.0, nan, infinity}) {
+        bonds.push_back(make_bond("DIRTY" + std::to_string(bonds.size())));
+        bonds.back().dirty_price = price;
+        expected_skips.push_back(bonds.back().cusip);
+    }
+
+    const auto basket = analyze_basket(make_futures(), bonds, settle, repo);
+    ASSERT_EQ(basket.bonds.size(), 1U);
+    EXPECT_EQ(basket.ctd_cusip, "GOOD");
+    EXPECT_EQ(basket.bonds[0].ctd_rank, 1);
+    EXPECT_EQ(basket.skipped_cusips, expected_skips);
+}
+
+TEST(TreasuryBasisTest, UnpricedFuturesSkipTheWholeBasket) {
+    for (const double price : {0.0, -112.0, nan, infinity}) {
+        const auto basket =
+            analyze_basket(make_futures(price), {make_bond("A"), make_bond("B")}, settle, repo);
+        EXPECT_TRUE(basket.bonds.empty()) << price;
+        EXPECT_FALSE(basket.ctd_cusip.has_value()) << price;
+        EXPECT_EQ(basket.skipped_cusips, (std::vector<std::string>{"A", "B"})) << price;
+        EXPECT_EQ(basket.avg_net_basis, 0.0) << price;
+        EXPECT_EQ(basket.ctd_implied_repo, 0.0) << price;
+    }
+}
+
+TEST(TreasuryBasisTest, HedgeRatioIsContractsPerMillionFace) {
+    const auto hedge_ratio = [](TreasuryFuturesProduct product, double notional) {
+        auto futures = make_futures();
+        futures.product = product;
+        futures.notional = notional;
+        const auto basket = analyze_basket(futures, {make_bond()}, settle, repo);
+        EXPECT_EQ(basket.bonds.size(), 1U);
+        return basket.bonds.at(0).hedge_ratio.value() / basket.bonds.at(0).conversion_factor;
+    };
+    EXPECT_NEAR(hedge_ratio(TreasuryFuturesProduct::TY, 100'000.0), 10.0, 1e-12);
+    // An unset contract size falls back to the product's: $200k for TU, $100k otherwise
+    EXPECT_NEAR(hedge_ratio(TreasuryFuturesProduct::TY, 0.0), 10.0, 1e-12);
+    EXPECT_NEAR(hedge_ratio(TreasuryFuturesProduct::TU, 0.0), 5.0, 1e-12);
+    EXPECT_NEAR(hedge_ratio(TreasuryFuturesProduct::TY, 50'000.0), 20.0, 1e-12);
 }
 
 TEST(TreasuryBasisTest, BasketUsesProductRounding) {
@@ -404,6 +496,90 @@ TEST(CIPBasisTest, UnusableInputsAreFlagged) {
     expect_invalid(spot, forward, make_rate(Currency::GBP, -5.0)); // 1 + r x t < 0
 }
 
+struct CIPInputs {
+    FXSpot spot = make_spot(Currency::GBP, 1.25, 0.0001);
+    FXForward forward = make_forward(Currency::GBP, gbp_parity, 0.0001);
+    InterestRate gbp = make_rate(Currency::GBP, r_gbp, 0.0005);
+    InterestRate usd = make_rate(Currency::USD, r_usd, 0.0005);
+
+    [[nodiscard]] auto basis() const { return calculate_cip_basis(spot, forward, gbp, usd); }
+};
+
+void expect_rejected(const std::string& what, const std::function<void(CIPInputs&)>& corrupt) {
+    CIPInputs inputs;
+    ASSERT_TRUE(inputs.basis().is_valid);
+    corrupt(inputs);
+    const auto r = inputs.basis();
+    EXPECT_FALSE(r.is_valid) << what;
+    EXPECT_FALSE(r.is_exploitable) << what;
+    EXPECT_EQ(r.arb_direction, "none") << what;
+    for (const double measure :
+         {r.theoretical_forward, r.cip_basis_bps, r.annualized_basis, r.basis_bid, r.basis_ask,
+          r.round_trip_cost_bps, r.arb_pnl_per_million}) {
+        EXPECT_EQ(measure, 0.0) << what;
+    }
+}
+
+TEST(CIPBasisTest, RejectsNonFiniteQuotes) {
+    for (const double bad : {nan, infinity, -infinity}) {
+        for (double FXSpot::*field : {&FXSpot::mid, &FXSpot::bid, &FXSpot::ask}) {
+            expect_rejected("spot", [&](CIPInputs& in) { in.spot.*field = bad; });
+        }
+        for (double FXForward::*field :
+             {&FXForward::outright_mid, &FXForward::outright_bid, &FXForward::outright_ask}) {
+            expect_rejected("forward", [&](CIPInputs& in) { in.forward.*field = bad; });
+        }
+        for (double InterestRate::*field :
+             {&InterestRate::rate_mid, &InterestRate::rate_bid, &InterestRate::rate_ask}) {
+            expect_rejected("base rate", [&](CIPInputs& in) { in.gbp.*field = bad; });
+            expect_rejected("quote rate", [&](CIPInputs& in) { in.usd.*field = bad; });
+        }
+    }
+}
+
+TEST(CIPBasisTest, RejectsCrossedQuotes) {
+    // Crossed markets would otherwise report a phantom arbitrage
+    expect_rejected("spot", [](CIPInputs& in) { std::swap(in.spot.bid, in.spot.ask); });
+    expect_rejected("forward", [](CIPInputs& in) {
+        std::swap(in.forward.outright_bid, in.forward.outright_ask);
+    });
+    expect_rejected("base rate",
+                    [](CIPInputs& in) { std::swap(in.gbp.rate_bid, in.gbp.rate_ask); });
+    expect_rejected("quote rate",
+                    [](CIPInputs& in) { std::swap(in.usd.rate_bid, in.usd.rate_ask); });
+}
+
+TEST(CIPBasisTest, RejectsNonPositiveBaseGrowthOnAnySide) {
+    // 1 + r x t < 0 on the bid alone; the mid and ask stay usable
+    expect_rejected("bid", [](CIPInputs& in) { in.gbp.rate_bid = -5.0; });
+}
+
+TEST(CIPBasisTest, RejectsMismatchedCurrencies) {
+    expect_rejected("forward base", [](CIPInputs& in) { in.forward.base = Currency::EUR; });
+    expect_rejected("forward quote", [](CIPInputs& in) { in.forward.quote = Currency::JPY; });
+    expect_rejected("base rate", [](CIPInputs& in) { in.gbp.currency = Currency::EUR; });
+    expect_rejected("quote rate", [](CIPInputs& in) { in.usd.currency = Currency::EUR; });
+    expect_rejected("rates the wrong way round", [](CIPInputs& in) { std::swap(in.gbp, in.usd); });
+}
+
+TEST(CIPBasisTest, HonorsExplicitDayCounts) {
+    // Quote both rates on the other currency's usual basis
+    CIPInputs inputs;
+    inputs.gbp.day_count = ql::Actual360();
+    inputs.usd.day_count = ql::Actual365Fixed();
+    const auto r = inputs.basis();
+    ASSERT_TRUE(r.is_valid);
+    EXPECT_NEAR(r.year_fraction, 92.0 / 365.0, 1e-15);
+    EXPECT_NEAR(r.theoretical_forward,
+                1.25 * (1.0 + r_usd * 92.0 / 365.0) / (1.0 + r_gbp * 92.0 / 360.0), 1e-12);
+
+    // Stating the convention explicitly changes nothing
+    CIPInputs stated;
+    stated.gbp.day_count = ql::Actual365Fixed();
+    stated.usd.day_count = ql::Actual360();
+    EXPECT_DOUBLE_EQ(stated.basis().cip_basis_bps, CIPInputs{}.basis().cip_basis_bps);
+}
+
 TEST(CIPBasisTest, FXSwapMatchesOutright) {
     FXSwap swap;
     swap.base = Currency::GBP;
@@ -472,6 +648,31 @@ TEST(G10BasisTest, SummaryStatistics) {
     EXPECT_NEAR(snapshot.basis_dispersion, 10.0, 1e-8);
     EXPECT_EQ(snapshot.richest_pair, "CHFUSD");
     EXPECT_EQ(snapshot.cheapest_pair, "EURUSD");
+}
+
+TEST(G10BasisTest, BadQuotesDoNotReachTheSummary) {
+    auto crossed = make_spot(Currency::EUR, 1.08, 0.001);
+    std::swap(crossed.bid, crossed.ask);
+    auto nan_rate = make_rate(Currency::CHF, 0.005);
+    nan_rate.rate_ask = nan;
+    const std::vector<FXSpot> spots = {crossed, make_spot(Currency::CHF, 1.12),
+                                       make_spot(Currency::GBP, 1.25)};
+    const std::vector<FXForward> forwards = {make_forward(Currency::EUR, 1.09),
+                                             make_forward(Currency::CHF, 1.13),
+                                             make_forward(Currency::GBP, gbp_parity)};
+    const std::vector<InterestRate> rates = {make_rate(Currency::EUR, 0.025), nan_rate,
+                                             make_rate(Currency::GBP, r_gbp)};
+
+    const auto snapshot =
+        analyze_g10_basis(spot_date, "3M", spots, forwards, rates, make_rate(Currency::USD, r_usd));
+    ASSERT_EQ(snapshot.basis_by_pair.size(), 1U);
+    EXPECT_EQ(snapshot.richest_pair, "GBPUSD");
+    EXPECT_NEAR(snapshot.avg_basis_bps, 0.0, 1e-8);
+
+    // A non-USD "USD" rate invalidates every pair
+    EXPECT_TRUE(
+        analyze_g10_basis(spot_date, "3M", spots, forwards, rates, make_rate(Currency::EUR, r_usd))
+            .basis_by_pair.empty());
 }
 
 TEST(G10BasisTest, EmptySnapshotIsDefined) {

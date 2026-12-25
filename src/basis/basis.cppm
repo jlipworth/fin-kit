@@ -16,6 +16,70 @@ export module finkit.basis;
 
 import finkit.types;
 
+// Implementation details (not exported)
+namespace finkit::basis::detail {
+
+namespace ql = QuantLib;
+
+using finkit::types::TreasuryFuturesProduct;
+
+/// Coupons per 100 face received over a holding period, before any reinvestment
+struct InterimCoupons {
+    double amount{0.0};     // sum(C_i)
+    double amount_yrs{0.0}; // sum(C_i x d_i / 360), with d_i days from payment to delivery
+};
+
+/// Coupon dates after `settle_date` up to and including `delivery_date`
+[[nodiscard]] auto interim_coupons(const finkit::types::Bond& bond, const ql::Date& settle_date,
+                                   const ql::Date& delivery_date) -> InterimCoupons {
+    InterimCoupons coupons;
+    if (delivery_date <= settle_date) {
+        return coupons;
+    }
+
+    const auto ql_bond = finkit::types::make_treasury_bond(
+        bond.coupon, bond.maturity, bond.issue_date, bond.first_coupon_date, settle_date);
+    for (const auto& cashflow : ql_bond.cashflows()) {
+        const ql::Date pay_date = cashflow->date();
+        if (pay_date <= settle_date || pay_date > delivery_date) {
+            continue;
+        }
+        // Skip the redemption, which is not a coupon
+        if (ql::ext::dynamic_pointer_cast<ql::Coupon>(cashflow)) {
+            coupons.amount += cashflow->amount();
+            coupons.amount_yrs +=
+                cashflow->amount() * static_cast<double>(delivery_date - pay_date) / 360.0;
+        }
+    }
+    return coupons;
+}
+
+[[nodiscard]] auto is_positive_finite(double value) -> bool {
+    return std::isfinite(value) && value > 0.0;
+}
+
+/// Face value of one contract, from the product when the contract does not state it
+[[nodiscard]] auto contract_face(const finkit::types::FuturesContract& futures) -> double {
+    if (is_positive_finite(futures.notional)) {
+        return futures.notional;
+    }
+    return futures.product == TreasuryFuturesProduct::TU ? 200'000.0 : 100'000.0;
+}
+
+/// Finite, positive and uncrossed
+[[nodiscard]] auto is_valid_fx_quote(double mid, double bid, double ask) -> bool {
+    return is_positive_finite(mid) && is_positive_finite(bid) && is_positive_finite(ask) &&
+           bid <= ask;
+}
+
+/// Finite and uncrossed; negative rates are fine
+[[nodiscard]] auto is_valid_rate_quote(const finkit::types::InterestRate& rate) -> bool {
+    return std::isfinite(rate.rate_mid) && std::isfinite(rate.rate_bid) &&
+           std::isfinite(rate.rate_ask) && rate.rate_bid <= rate.rate_ask;
+}
+
+} // namespace finkit::basis::detail
+
 export namespace finkit::basis {
 
 using std::optional;
@@ -116,53 +180,42 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 [[nodiscard]] auto interim_coupon_income(const Bond& bond, const ql::Date& settle_date,
                                          const ql::Date& delivery_date,
                                          double reinvestment_rate = 0.0) -> double {
-    if (delivery_date <= settle_date) {
-        return 0.0;
-    }
-
-    const auto ql_bond = finkit::types::make_treasury_bond(
-        bond.coupon, bond.maturity, bond.issue_date, bond.first_coupon_date, settle_date);
-
-    double income = 0.0;
-    for (const auto& cashflow : ql_bond.cashflows()) {
-        const ql::Date pay_date = cashflow->date();
-        if (pay_date <= settle_date || pay_date > delivery_date) {
-            continue;
-        }
-        // Skip the redemption, which is not a coupon
-        if (ql::ext::dynamic_pointer_cast<ql::Coupon>(cashflow)) {
-            const double days = static_cast<double>(delivery_date - pay_date);
-            income += cashflow->amount() * (1.0 + reinvestment_rate * days / 360.0);
-        }
-    }
-    return income;
+    const auto coupons = detail::interim_coupons(bond, settle_date, delivery_date);
+    return coupons.amount + reinvestment_rate * coupons.amount_yrs;
 }
 
 /// Implied repo rate (simple interest, ACT/360)
 ///
-/// repo = ((Futures x CF + Accrued at delivery + Coupons) / Purchase - 1) x 360 / days
+/// The rate r at which cash-and-carry breaks even, with the purchase price P financed for
+/// d days and each coupon C_i reinvested for the d_i days from its payment to delivery:
 ///
-/// Accrued at delivery and interim coupons (without reinvestment income) are derived
-/// from the bond's schedule unless supplied. Returns 0.0 when delivery is not after
-/// settlement or the purchase price is not positive.
-[[nodiscard]] auto implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
-                                     const ql::Date& settle_date, const ql::Date& delivery_date,
-                                     optional<double> accrued_at_delivery = std::nullopt,
-                                     optional<double> interim_coupons = std::nullopt) -> double {
+///   P x (1 + r x d/360) = I + sum(C_i x (1 + r x d_i/360))
+///   r = (I + sum(C_i) - P) / (P x d/360 - sum(C_i x d_i/360))
+///
+/// where I = Futures x CF + Accrued at delivery is the invoice price. It depends on no
+/// external repo rate. Accrued at delivery is derived from the bond's schedule unless
+/// supplied; the coupons always are, since their timing matters. Returns 0.0 when delivery
+/// is not after settlement or the prices cannot define a rate (non-finite, or a
+/// non-positive purchase price).
+[[nodiscard]] auto
+implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
+                  const ql::Date& settle_date, const ql::Date& delivery_date,
+                  optional<double> accrued_at_delivery = std::nullopt) -> double {
     const auto days = delivery_date - settle_date;
     const double purchase_price = bond.full_price();
-    if (days <= 0 || purchase_price <= 0.0) {
+    if (!(days > 0 && detail::is_positive_finite(purchase_price))) {
         return 0.0;
     }
 
+    const auto coupons = detail::interim_coupons(bond, settle_date, delivery_date);
+    const double financed = purchase_price * static_cast<double>(days) / 360.0 - coupons.amount_yrs;
     const double accrued =
         accrued_at_delivery ? *accrued_at_delivery : accrued_interest_at(bond, delivery_date);
-    const double coupons = interim_coupons
-                               ? *interim_coupons
-                               : interim_coupon_income(bond, settle_date, delivery_date);
-    const double proceeds = futures.price * cf + accrued + coupons;
-
-    return (proceeds / purchase_price - 1.0) * (360.0 / static_cast<double>(days));
+    const double profit = futures.price * cf + accrued + coupons.amount - purchase_price;
+    if (!(financed > 0.0 && std::isfinite(profit))) {
+        return 0.0;
+    }
+    return profit / financed;
 }
 
 /// Carry to delivery: coupon carry minus financing cost, in price points
@@ -198,8 +251,9 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 /// Analyze a deliverable basket for a futures contract
 ///
 /// Assumes delivery on the first delivery day, or on `settle_date` if later. Bonds
-/// that cannot be analyzed are listed in `skipped_cusips` and left out of the ranking
-/// and summary statistics.
+/// that cannot be analyzed (matured by delivery, or without a positive finite price) are
+/// listed in `skipped_cusips` and left out of the ranking and summary statistics. Without
+/// a positive finite futures price that is every bond.
 [[nodiscard]] auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
                                   const ql::Date& settle_date,
                                   double repo_rate) -> DeliverableBasket {
@@ -210,12 +264,25 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
     basket.repo_rate = repo_rate;
     basket.bonds.reserve(bonds.size());
 
+    if (!detail::is_positive_finite(futures.price)) {
+        spdlog::warn("Skipping {} basket: unusable futures price {}", futures.code, futures.price);
+        for (const auto& bond : bonds) {
+            basket.skipped_cusips.push_back(bond.cusip);
+        }
+        return basket;
+    }
+
     const ql::Date delivery_date = std::max(settle_date, futures.first_delivery);
 
     for (const auto& bond : bonds) {
         try {
             if (bond.maturity <= delivery_date) {
                 throw std::invalid_argument("bond matures on or before delivery");
+            }
+            // An unpriced bond would look infinitely cheap and win the ranking
+            if (!detail::is_positive_finite(bond.clean_price) ||
+                !detail::is_positive_finite(bond.full_price())) {
+                throw std::invalid_argument("bond has no positive finite price");
             }
 
             BasisResult result;
@@ -242,11 +309,13 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 
             result.implied_repo =
                 implied_repo_rate(bond, futures, result.conversion_factor, settle_date,
-                                  delivery_date, accrued_at_delivery, result.coupon_income);
+                                  delivery_date, accrued_at_delivery);
 
-            // Hedge ratio: CF x (Futures DV01 / Cash DV01)
-            // Simplified: just CF for now
-            result.hedge_ratio = result.conversion_factor;
+            // Contracts per $1M face = (Cash DV01 / Futures DV01) x ($1M / Contract face).
+            // Futures DV01 is roughly CTD DV01 / CTD CF, so for the CTD the DV01 ratio is
+            // its CF. Used for every bond as a simplification.
+            result.hedge_ratio =
+                result.conversion_factor * 1'000'000.0 / detail::contract_face(futures);
 
             // A NaN would break the strict weak ordering of the sort below
             if (!std::isfinite(result.net_basis)) {
@@ -295,12 +364,15 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 /// Calculate CIP basis from FX forward and interest rates
 ///
 /// CIP: F/S = (1 + r_quote x t_quote) / (1 + r_base x t_base), where each year
-/// fraction uses its own currency's day count.
+/// fraction uses its rate's `day_count`, or its currency's convention if that is empty.
 /// Basis = implied_r_quote - actual_r_quote
 ///
-/// Bid rates are what a lender earns and ask rates what a borrower pays. When the
-/// inputs cannot define a basis (non-positive tenor, spot, forward or base growth
-/// factor), returns `is_valid == false` with zero measures.
+/// Bid rates are what a lender earns and ask rates what a borrower pays. Returns
+/// `is_valid == false` with zero measures when the inputs cannot define a basis:
+/// - a non-positive tenor,
+/// - a non-finite or crossed (bid > ask) quote, or a non-positive FX quote,
+/// - a base rate with 1 + r x t <= 0,
+/// - a forward or rate in a different currency from the spot's.
 [[nodiscard]] auto calculate_cip_basis(const FXSpot& spot, const FXForward& forward,
                                        const InterestRate& rate_base,
                                        const InterestRate& rate_quote) -> CIPBasisResult {
@@ -312,10 +384,13 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
     result.start_date = spot.spot_date;
     result.end_date = forward.value_date;
 
-    const double t_base =
-        get_convention(spot.base).day_count.yearFraction(spot.spot_date, forward.value_date);
-    const double t_quote =
-        get_convention(spot.quote).day_count.yearFraction(spot.spot_date, forward.value_date);
+    const auto year_fraction = [&](const InterestRate& rate, Currency currency) {
+        const auto& day_count =
+            rate.day_count.empty() ? get_convention(currency).day_count : rate.day_count;
+        return day_count.yearFraction(spot.spot_date, forward.value_date);
+    };
+    const double t_base = year_fraction(rate_base, spot.base);
+    const double t_quote = year_fraction(rate_quote, spot.quote);
     result.year_fraction = t_quote;
 
     result.fx_spot = spot.mid;
@@ -327,11 +402,18 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
     const double r_q = rate_quote.rate_mid;
     const double base_growth = 1.0 + rate_base.rate_mid * t_base;
 
-    // Negated so that NaN inputs are rejected too
-    if (!(t_base > 0.0 && t_quote > 0.0 && spot.mid > 0.0 && spot.bid > 0.0 && spot.ask > 0.0 &&
-          forward.outright_mid > 0.0 && forward.outright_bid > 0.0 && forward.outright_ask > 0.0 &&
-          base_growth > 0.0)) {
-        result.theoretical_forward = spot.mid;
+    const bool currencies_match = forward.base == spot.base && forward.quote == spot.quote &&
+                                  rate_base.currency == spot.base &&
+                                  rate_quote.currency == spot.quote;
+    const bool quotes_usable = detail::is_valid_fx_quote(spot.mid, spot.bid, spot.ask) &&
+                               detail::is_valid_fx_quote(forward.outright_mid, forward.outright_bid,
+                                                         forward.outright_ask) &&
+                               detail::is_valid_rate_quote(rate_base) &&
+                               detail::is_valid_rate_quote(rate_quote);
+    const bool growth_positive = t_base > 0.0 && t_quote > 0.0 && base_growth > 0.0 &&
+                                 1.0 + rate_base.rate_bid * t_base > 0.0 &&
+                                 1.0 + rate_base.rate_ask * t_base > 0.0;
+    if (!currencies_match || !quotes_usable || !growth_positive) {
         return result;
     }
     result.is_valid = true;
@@ -418,7 +500,8 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 }
 
 /// Analyze CIP basis across all G10 USD pairs for a given tenor
-/// Pairs with missing or unusable quotes are left out of the snapshot
+/// Pairs with missing or unusable quotes (see `calculate_cip_basis`) are left out of the
+/// snapshot
 [[nodiscard]] auto analyze_g10_basis(const ql::Date& as_of, const string& tenor,
                                      const vector<FXSpot>& spots, const vector<FXForward>& forwards,
                                      const vector<InterestRate>& rates,

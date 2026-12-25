@@ -1,5 +1,6 @@
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <ql/quantlib.hpp>
 #include <stdexcept>
 #include <string>
@@ -160,12 +161,53 @@ TEST(ParSwapCurveTest, RepricesBootstrapInputs) {
     }
 }
 
-TEST(PortfolioDV01Test, SumsSignedRisk) {
+TEST(OISSwapTest, RejectsUnusableNotionalsAndRates) {
+    const auto curve = flat_curve(0.04);
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double infinity = std::numeric_limits<double>::infinity();
+    const auto expect_rejected = [&](const OISSwapSpec& spec, const std::string& field) {
+        const auto result = value_ois_swap(spec, curve, curve, today);
+        EXPECT_FALSE(result.success);
+        EXPECT_NE(result.error_message.find(field), std::string::npos) << result.error_message;
+        EXPECT_EQ(result.npv, 0.0);
+        EXPECT_THROW((void)portfolio_dv01({make_spec(true), spec}, curve, today),
+                     std::invalid_argument);
+    };
+    for (const double notional : {0.0, -1e6, nan, infinity}) {
+        auto spec = make_spec(true);
+        spec.notional = notional;
+        expect_rejected(spec, "notional");
+    }
+    for (const double rate : {nan, infinity, -infinity}) {
+        expect_rejected(make_spec(true, rate), "fixed rate");
+    }
+    EXPECT_TRUE(value_ois_swap(make_spec(true, -0.005), curve, curve, today).success);
+}
+
+TEST(PortfolioDV01Test, RejectsMixedCurrencies) {
+    // One curve cannot price both, and USD and GBP risk do not add
     const auto curve = flat_curve(0.035);
     OISSwapSpec sonia = make_spec(false, 0.03, 7);
     sonia.currency = Currency::GBP;
     sonia.index = OvernightIndex::SONIA;
-    const std::vector<OISSwapSpec> swaps = {make_spec(true), sonia, make_spec(true, 0.02, 10)};
+    EXPECT_THROW((void)portfolio_dv01({make_spec(true), sonia}, curve, today),
+                 std::invalid_argument);
+    EXPECT_NEAR(portfolio_dv01({sonia}, curve, today),
+                value_ois_swap(sonia, curve, curve, today).dv01, 1e-8);
+}
+
+TEST(PortfolioDV01Test, RejectsAMismatchedIndexAnywhere) {
+    auto mismatched = make_spec(true);
+    mismatched.index = OvernightIndex::SONIA;
+    const auto curve = flat_curve(0.035);
+    EXPECT_THROW((void)portfolio_dv01({make_spec(true), mismatched}, curve, today),
+                 std::invalid_argument);
+}
+
+TEST(PortfolioDV01Test, SumsSignedRisk) {
+    const auto curve = flat_curve(0.035);
+    const std::vector<OISSwapSpec> swaps = {make_spec(true), make_spec(false, 0.03, 7),
+                                            make_spec(true, 0.02, 10)};
 
     double expected = 0.0;
     for (const auto& spec : swaps) {

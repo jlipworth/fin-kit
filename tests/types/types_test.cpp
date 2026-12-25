@@ -96,6 +96,23 @@ TEST(ScopedEvaluationDateTest, RestoresAfterException) {
     ql::Settings::instance().resetEvaluationDate();
 }
 
+// QuantLib stores the new date before it notifies, so a throwing observer would otherwise
+// leave the target date in place with no guard object alive to undo it
+TEST(ScopedEvaluationDateTest, RestoresWhenAnObserverRejectsTheDate) {
+    struct Rejecting : ql::Observer {
+        void update() override { throw std::runtime_error("cannot update"); }
+    };
+    const ql::Date original(3, ql::March, 2025);
+    ql::Settings::instance().evaluationDate() = original;
+    {
+        Rejecting observer;
+        observer.registerWith(ql::Settings::instance().evaluationDate());
+        EXPECT_ANY_THROW(ScopedEvaluationDate(ql::Date(4, ql::March, 2025)));
+        EXPECT_EQ(stored_evaluation_date(), original);
+    }
+    ql::Settings::instance().resetEvaluationDate();
+}
+
 TEST(ScopedEvaluationDateTest, UnsetDateStaysFloating) {
     ql::Settings::instance().resetEvaluationDate();
     { const ScopedEvaluationDate guard(ql::Date(4, ql::March, 2025)); }
@@ -152,6 +169,17 @@ TEST(TreasuryBondTest, HonorsLongFirstCoupon) {
     EXPECT_EQ(with_long.cashflows()[0]->date(), long_first);
     // One full period plus 61 of the 181 days from 15 Nov 2024 to 15 May 2025
     EXPECT_NEAR(with_long.cashflows()[0]->amount(), 2.0 * (1.0 + 61.0 / 181.0), 1e-10);
+}
+
+TEST(TreasuryBondTest, FirstCouponNeedsAnIssueDate) {
+    // Accrual starts at the last regular coupon date when the issue date is unknown. Pairing
+    // that with a later first coupon would merge two periods into one 12-month coupon.
+    const ql::Date settle(15, ql::January, 2025);
+    const auto bond = make_treasury_bond(0.04, ql::Date(15, ql::November, 2034), ql::Date(),
+                                         ql::Date(15, ql::November, 2025), settle);
+    EXPECT_EQ(bond.cashflows().front()->date(), ql::Date(15, ql::May, 2025));
+    EXPECT_NEAR(bond.cashflows().front()->amount(), 2.0, 1e-12);
+    EXPECT_NEAR(bond.accruedAmount(settle), 2.0 * 61.0 / 181.0, 1e-12);
 }
 
 TEST(TreasuryBondTest, RequiresUsableDates) {

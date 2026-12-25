@@ -13,6 +13,7 @@ module;
 #include <string>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 export module finkit.bootstrap;
@@ -56,16 +57,68 @@ using RateHelpers = std::vector<ql::ext::shared_ptr<ql::RateHelper>>;
         calendar); // Overnight calendar
 }
 
+/// Restores an index's stored fixings on scope exit, including when an exception unwinds.
+///
+/// QuantLib keeps fixings in a process-wide store shared by every instance of the index,
+/// so concurrent pricing still needs external synchronization.
+class ScopedIndexFixings {
+public:
+    explicit ScopedIndexFixings(const ql::Index& index)
+        : name_(index.name()), history_(index.timeSeries()) {}
+
+    ~ScopedIndexFixings() {
+        try {
+            // setHistory() notifies observers before it writes. Defer that, so they see the
+            // restored fixings and one that throws cannot prevent the restore.
+            auto& updates = ql::ObservableSettings::instance();
+            const bool defer = updates.updatesEnabled();
+            if (defer) {
+                updates.disableUpdates(true);
+            }
+            QL_DEPRECATED_DISABLE_WARNING // Index offers no exact replacement
+            ql::IndexManager::instance()
+                .setHistory(name_, std::move(history_));
+            QL_DEPRECATED_ENABLE_WARNING
+            if (defer) {
+                updates.enableUpdates();
+            }
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // Only the deferred notification can fail, after the fixings are restored
+        }
+    }
+
+    ScopedIndexFixings(const ScopedIndexFixings&) = delete;
+    auto operator=(const ScopedIndexFixings&) -> ScopedIndexFixings& = delete;
+    ScopedIndexFixings(ScopedIndexFixings&&) = delete;
+    auto operator=(ScopedIndexFixings&&) -> ScopedIndexFixings& = delete;
+
+private:
+    std::string name_;
+    ql::TimeSeries<ql::Real> history_;
+};
+
+/// A curve usable up to `max_date`, which may lie past its last node. The stretch beyond
+/// the node uses the curve's own flat-forward extrapolation.
+template <class Curve> class ExtendedCurve : public Curve {
+public:
+    template <class... Args>
+    explicit ExtendedCurve(const ql::Date& max_date, Args&&... args)
+        : Curve(std::forward<Args>(args)...) {
+        this->maxDate_ = std::max(max_date, Curve::maxDate());
+    }
+};
+
 /// Bootstrap, then rebuild the curve from its solved nodes.
 ///
 /// A PiecewiseYieldCurve is lazy and its helpers derive their dates from the global
 /// evaluation date, so returning one would let it re-bootstrap on the wrong dates as
-/// soon as that global changes. The rebuilt curve depends only on its nodes.
+/// soon as that global changes. The rebuilt curve depends only on its nodes. It ends at
+/// its last node, or at `max_date` if an instrument needs rates beyond that.
 template <class Traits, class Interpolator>
 [[nodiscard]] auto
 solve_curve(const ql::Date& reference_date, const RateHelpers& helpers,
             const ql::DayCounter& day_count, const ql::Calendar& calendar,
-            const Interpolator& interpolator,
+            const Interpolator& interpolator, const ql::Date& max_date,
             std::vector<ql::Date>& pillars) -> ql::ext::shared_ptr<ql::YieldTermStructure> {
     using PiecewiseCurve = ql::PiecewiseYieldCurve<Traits, Interpolator>;
 
@@ -77,25 +130,25 @@ solve_curve(const ql::Date& reference_date, const RateHelpers& helpers,
     PiecewiseCurve piecewise(
         reference_date, helpers, day_count, interpolator,
         typename PiecewiseCurve::bootstrap_type(ql::Null<ql::Real>(), min_value));
-    // SR1 averages daily forwards, and the last one can end past a weekend month-end
+    // An instrument can need rates past the last pillar (see `max_date`)
     piecewise.enableExtrapolation();
     pillars = piecewise.dates();
 
-    using FrozenCurve = typename Traits::template curve<Interpolator>::type;
-    return ql::ext::make_shared<FrozenCurve>(pillars, piecewise.data(), day_count, calendar,
-                                             interpolator);
+    using FrozenCurve = ExtendedCurve<typename Traits::template curve<Interpolator>::type>;
+    return ql::ext::make_shared<FrozenCurve>(max_date, pillars, piecewise.data(), day_count,
+                                             calendar, interpolator);
 }
 
 template <class Traits>
 [[nodiscard]] auto
 solve_curve(const ql::Date& reference_date, const RateHelpers& helpers,
             const ql::DayCounter& day_count, const ql::Calendar& calendar,
-            CurveConfig::Interpolation interpolation,
+            CurveConfig::Interpolation interpolation, const ql::Date& max_date,
             std::vector<ql::Date>& pillars) -> ql::ext::shared_ptr<ql::YieldTermStructure> {
     switch (interpolation) {
     case CurveConfig::Interpolation::Linear:
         return solve_curve<Traits>(reference_date, helpers, day_count, calendar, ql::Linear(),
-                                   pillars);
+                                   max_date, pillars);
     case CurveConfig::Interpolation::LogLinear:
         if constexpr (std::is_same_v<Traits, ql::ForwardRate>) {
             // Needs an integral of the forward that QuantLib does not implement
@@ -103,28 +156,30 @@ solve_curve(const ql::Date& reference_date, const RateHelpers& helpers,
                                         "supported; choose another interpolation");
         } else {
             return solve_curve<Traits>(reference_date, helpers, day_count, calendar,
-                                       ql::LogLinear(), pillars);
+                                       ql::LogLinear(), max_date, pillars);
         }
     case CurveConfig::Interpolation::Cubic:
         return solve_curve<Traits>(reference_date, helpers, day_count, calendar, ql::Cubic(),
-                                   pillars);
+                                   max_date, pillars);
     case CurveConfig::Interpolation::MonotonicCubic:
         return solve_curve<Traits>(reference_date, helpers, day_count, calendar,
-                                   ql::Cubic(ql::CubicInterpolation::Kruger, true), pillars);
+                                   ql::Cubic(ql::CubicInterpolation::Kruger, true), max_date,
+                                   pillars);
     }
     throw std::invalid_argument("Unknown curve interpolation");
 }
 
 /// Bootstrap the helpers as configured and report the curve at its pillars.
 /// Zero rates use `config.compounding` (annual frequency where that applies);
-/// forwards are instantaneous.
+/// forwards are instantaneous. `max_date` extends the curve past its last pillar if later.
 [[nodiscard]] auto build_curve(const ql::Date& reference_date, const RateHelpers& helpers,
                                const ql::DayCounter& day_count, const ql::Calendar& calendar,
-                               const CurveConfig& config) -> BootstrapResult {
+                               const CurveConfig& config,
+                               const ql::Date& max_date = ql::Date()) -> BootstrapResult {
     BootstrapResult result;
     const auto solve = [&]<class Traits>() {
         return solve_curve<Traits>(reference_date, helpers, day_count, calendar,
-                                   config.interpolation, result.pillar_dates);
+                                   config.interpolation, max_date, result.pillar_dates);
     };
     switch (config.variable) {
     case CurveConfig::InterpolationVariable::DiscountFactors:
@@ -234,6 +289,10 @@ auto discount_factor(const ql::YieldTermStructure& curve, const ql::Date& date) 
 ///
 /// Futures are quoted by `price`; `convexity_adj` is the decimal futures-minus-forward
 /// rate. SR1 settles to the simple average of daily rates, SR3 to the compounded rate.
+///
+/// `fixings` before `settle_date` override QuantLib's stored SOFR history for this call
+/// only. The curve ends at its last pillar, or at the next business day after an SR1 month
+/// that ends on a non-business day, whose last overnight rate runs until then.
 [[nodiscard]] auto
 bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>& futures,
                      const vector<OISQuote>& swaps, const ql::Date& settle_date,
@@ -245,7 +304,11 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
         const auto& convention = get_convention(Currency::USD);
         const auto sofr = finkit::types::make_overnight_index(convention.ois_index);
 
-        // Fixings are stored globally in QuantLib, so allow them to be re-supplied
+        // Fixings are stored globally in QuantLib: overwrite them, then put them back
+        optional<detail::ScopedIndexFixings> stored_fixings;
+        if (!fixings.empty()) {
+            stored_fixings.emplace(*sofr);
+        }
         for (const auto& fixing : fixings) {
             if (fixing.fixing_date < settle_date) {
                 sofr->addFixing(fixing.fixing_date, fixing.rate, true);
@@ -256,7 +319,12 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
         helpers.reserve(futures.size() + swaps.size());
 
         // Futures (short end)
+        ql::Date max_date;
         for (const auto& fut : futures) {
+            if (fut.type == SOFRFuturesType::SR1) {
+                max_date = std::max(max_date,
+                                    convention.calendar.adjust(fut.reference_end, ql::Following));
+            }
             const auto averaging = fut.type == SOFRFuturesType::SR1 ? ql::RateAveraging::Simple
                                                                     : ql::RateAveraging::Compound;
             helpers.push_back(ql::ext::make_shared<ql::OvernightIndexFutureRateHelper>(
@@ -277,7 +345,7 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
         }
 
         result = detail::build_curve(settle_date, helpers, config.day_count, convention.calendar,
-                                     config);
+                                     config, max_date);
         spdlog::info("SOFR curve bootstrapped with {} pillars", result.pillar_dates.size());
 
     } catch (const std::exception& e) {
@@ -357,7 +425,7 @@ struct FedProbabilityResult {
     int upper_move_bps{0};  // Upper 25bp bracket (lower + 25)
     double prob_upper{0.0}; // Probability of upper bracket outcome
 
-    // False when the supplied futures carry no information about the meeting. The
+    // False when the inputs are unusable or carry no information about the meeting. The
     // post-meeting rate is then the current rate and both probabilities are 0.
     bool success{true};
     string error_message;
@@ -379,6 +447,10 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
 /// the last day of the month its own contract settles entirely at the old rate. The
 /// move is then read from `next_month_futures_price` (assuming no meeting in that
 /// month); without it the result has `success == false`.
+///
+/// `current_target_rate` and the rate implied by the futures price used must be finite and
+/// between -10% and 50%, or the result has `success == false`. That also catches missing
+/// (0.0) prices, rates passed as prices and percentages passed as decimals.
 [[nodiscard]] auto calculate_fed_probability(
     double ff_futures_price, const ql::Date& meeting_date, double current_target_rate,
     const ql::Date& valuation_date,
@@ -394,30 +466,52 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
     const int days_before = meeting_date.dayOfMonth();
     const int days_after = days_in_month - days_before;
 
-    if (days_after > 0) {
-        // implied_avg = (days_before * current_rate + days_after * post_rate) / days_in_month
-        const double implied_avg = implied_rate_from_ff_futures(ff_futures_price);
-        result.implied_rate_post =
-            (implied_avg * days_in_month - days_before * current_target_rate) / days_after;
-    } else if (next_month_futures_price) {
-        result.implied_rate_post = implied_rate_from_ff_futures(*next_month_futures_price);
-    } else {
+    const auto fail = [&](const char* message) {
         result.implied_rate_post = current_target_rate;
         result.success = false;
-        result.error_message = "Month-end meeting: the next month's futures price is required";
+        result.error_message = message;
         spdlog::warn("Fed probability: {}", result.error_message);
         return result;
+    };
+    // Written so that NaN is rejected
+    const auto is_plausible = [](double rate) {
+        return rate >= -0.10 && rate <= 0.50;
+    };
+
+    if (!is_plausible(current_target_rate)) {
+        return fail("The current target rate must be a decimal between -10% and 50%");
+    }
+    if (days_after == 0 && !next_month_futures_price) {
+        return fail("Month-end meeting: the next month's futures price is required");
+    }
+    const double implied_rate =
+        implied_rate_from_ff_futures(days_after > 0 ? ff_futures_price : *next_month_futures_price);
+    if (!is_plausible(implied_rate)) {
+        return fail("The futures price must imply a rate between -10% and 50%");
+    }
+
+    if (days_after > 0) {
+        // implied_avg = (days_before * current_rate + days_after * post_rate) / days_in_month
+        result.implied_rate_post =
+            (implied_rate * days_in_month - days_before * current_target_rate) / days_after;
+    } else {
+        result.implied_rate_post = implied_rate;
     }
 
     // Calculate expected move
     result.expected_move_bps = (result.implied_rate_post - current_target_rate) * 10000.0;
 
-    // Bracket the expected move between two adjacent 25bp outcomes
-    const int lower = static_cast<int>(std::floor(result.expected_move_bps / 25.0)) * 25;
-    const double p_upper = (result.expected_move_bps - lower) / 25.0;
+    // Bracket the expected move between two adjacent 25bp outcomes. Snap rounding noise
+    // first: an exact multiple one ULP too low would floor into the bracket below.
+    double steps = result.expected_move_bps / 25.0;
+    if (const double nearest = std::round(steps); std::abs(steps - nearest) < 1e-9) {
+        steps = nearest;
+    }
+    const double lower_steps = std::floor(steps);
+    const double p_upper = std::clamp(steps - lower_steps, 0.0, 1.0);
 
-    result.lower_move_bps = lower;
-    result.upper_move_bps = lower + 25;
+    result.lower_move_bps = static_cast<int>(lower_steps) * 25;
+    result.upper_move_bps = result.lower_move_bps + 25;
     result.prob_upper = p_upper;
     result.prob_lower = 1.0 - p_upper;
 

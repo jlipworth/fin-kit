@@ -8,14 +8,13 @@
 
 module;
 
+#include <cmath>
 #include <exception>
-#include <map>
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 export module finkit.valuation:swap;
@@ -54,10 +53,10 @@ struct SwapValuation {
 struct OISSwapSpec {
     Currency currency{Currency::USD};
     OvernightIndex index{OvernightIndex::SOFR}; // Must be the currency's OIS index
-    double notional{1000000.0};
-    double fixed_rate{0.0}; // As decimal (0.05 = 5%)
-    int tenor_years{0};     // Tenor in years
-    bool pay_fixed{true};   // True = pay fixed, receive float
+    double notional{1000000.0};                 // Positive; direction is set by pay_fixed
+    double fixed_rate{0.0};                     // As decimal (0.05 = 5%)
+    int tenor_years{0};                         // Tenor in years
+    bool pay_fixed{true};                       // True = pay fixed, receive float
 };
 
 /// Get QuantLib overnight index
@@ -105,6 +104,14 @@ public:
         if (tenor_years <= 0) {
             throw std::invalid_argument(
                 fmt::format("Swap tenor must be positive, got {}Y", tenor_years));
+        }
+        if (!(notional > 0.0 && std::isfinite(notional))) {
+            throw std::invalid_argument(
+                fmt::format("Swap notional must be positive and finite, got {}", notional));
+        }
+        if (!std::isfinite(fixed_rate)) {
+            throw std::invalid_argument(
+                fmt::format("Swap fixed rate must be finite, got {}", fixed_rate));
         }
         return ql::MakeOIS(ql::Period(tenor_years, ql::Years), index_, fixed_rate)
             .withType(pay_fixed ? ql::Swap::Payer : ql::Swap::Receiver)
@@ -231,10 +238,11 @@ export namespace finkit::valuation {
 }
 
 /// Calculate DV01 for a swap portfolio
-/// @param swaps Vector of swap specs (with current fixed rates)
-/// @param curve Yield curve
+/// @param swaps Swap specs (with current fixed rates), all in one currency
+/// @param curve That currency's yield curve
 /// @param valuation_date Valuation date
-/// @return Portfolio NPV change for a +1bp parallel zero-curve shift
+/// @return Portfolio NPV change for a +1bp parallel zero-curve shift, in that currency
+/// @throws std::invalid_argument if the swaps mix currencies
 /// @throws std::exception if any swap cannot be priced, rather than omitting its risk
 [[nodiscard]] auto portfolio_dv01(const vector<OISSwapSpec>& swaps,
                                   const ql::Handle<ql::YieldTermStructure>& curve,
@@ -243,29 +251,29 @@ export namespace finkit::valuation {
         return 0.0;
     }
 
-    struct PricerPair {
-        detail::OISPricer base;
-        detail::OISPricer shifted;
-    };
+    // One curve cannot price several currencies, nor can their risks be added
+    const Currency currency = swaps.front().currency;
+    const OvernightIndex index = swaps.front().index;
+    for (const auto& spec : swaps) {
+        if (spec.currency != currency) {
+            throw std::invalid_argument(
+                fmt::format("Portfolio DV01 requires a single currency, got {} and {}",
+                            finkit::types::currency_to_string(currency),
+                            finkit::types::currency_to_string(spec.currency)));
+        }
+        if (spec.index != index) {
+            throw std::invalid_argument("Portfolio DV01 requires a single overnight index");
+        }
+    }
 
     const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
     const auto shifted_curve = detail::shift_up_1bp(curve);
-    std::map<std::pair<Currency, OvernightIndex>, PricerPair> pricers;
+    const detail::OISPricer pricer(currency, index, curve, curve);
+    const detail::OISPricer shifted_pricer(currency, index, shifted_curve, shifted_curve);
 
     double total_dv01 = 0.0;
     for (const auto& spec : swaps) {
-        const auto key = std::pair{spec.currency, spec.index};
-        auto it = pricers.find(key);
-        if (it == pricers.end()) {
-            it = pricers
-                     .emplace(key,
-                              PricerPair{detail::OISPricer(spec.currency, spec.index, curve, curve),
-                                         detail::OISPricer(spec.currency, spec.index, shifted_curve,
-                                                           shifted_curve)})
-                     .first;
-        }
-        total_dv01 +=
-            it->second.shifted.make_swap(spec)->NPV() - it->second.base.make_swap(spec)->NPV();
+        total_dv01 += shifted_pricer.make_swap(spec)->NPV() - pricer.make_swap(spec)->NPV();
     }
     return total_dv01;
 }

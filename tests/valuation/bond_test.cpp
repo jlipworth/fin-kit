@@ -116,12 +116,64 @@ TEST(ZSpreadTest, RecoversKnownSpreadInBps) {
     EXPECT_NEAR(calculate_z_spread(bond, flat_curve(0.040), settle), 50.0, 1e-5);
 }
 
-TEST(CarryTest, FinancesFullPriceOnActual360) {
+// Return per unit of dirty price from holding at an unchanged semiannual yield, less repo.
+// `fraction` is the part of a coupon period the horizon covers.
+auto expected_carry_return(double yield, double fraction, double repo, int days) -> double {
+    return std::pow(1.0 + yield / 2.0, fraction) - 1.0 - repo * days / 360.0;
+}
+
+TEST(CarryTest, IsReturnOverRepoAtUnchangedYield) {
     auto bond = make_bond();
     bond.clean_price = 98.0;
-    bond.accrued_interest = 1.5;
-    EXPECT_NEAR(calculate_carry(bond, 0.045, 30), 30.0 * (4.0 / 365.0 - 99.5 * 0.045 / 360.0),
-                1e-12);
+    const auto valuation = value_bond_from_price(bond, 98.0, settle);
+    ASSERT_TRUE(valuation.success) << valuation.error_message;
+    // 30 of the 181 days from 15 Nov to 15 May, with no coupon in between
+    EXPECT_NEAR(calculate_carry(bond, 0.045, settle, 30) / valuation.dirty_price,
+                expected_carry_return(valuation.yield_to_maturity, 30.0 / 181.0, 0.045, 30), 1e-10);
+    EXPECT_NEAR(calculate_carry(bond, 0.045, settle, 0), 0.0, 1e-12);
+}
+
+TEST(CarryTest, CountsCouponsPaidWithinTheHorizon) {
+    const auto bond = [] {
+        auto b = make_bond();
+        b.clean_price = 98.0;
+        return b;
+    }();
+    const auto valuation = value_bond_from_price(bond, 98.0, settle);
+    // Settle to the 15 May coupon date itself: the price goes ex-coupon and the 2.0 is received
+    const int to_coupon = ql::Date(15, ql::May, 2025) - settle;
+    const double at_coupon = calculate_carry(bond, 0.045, settle, to_coupon);
+    EXPECT_NEAR(at_coupon / valuation.dirty_price,
+                expected_carry_return(valuation.yield_to_maturity, 120.0 / 181.0, 0.045, to_coupon),
+                1e-10);
+    // No jump across the coupon date
+    EXPECT_NEAR(calculate_carry(bond, 0.045, settle, to_coupon + 1) - at_coupon,
+                at_coupon - calculate_carry(bond, 0.045, settle, to_coupon - 1), 1e-3);
+}
+
+TEST(CarryTest, DoesNotDependOnTheCouponLevel) {
+    const auto curve = flat_curve(0.04);
+    const auto carry_return = [&](double coupon) {
+        auto bond = make_bond("C", coupon);
+        set_market(bond, curve);
+        return calculate_carry(bond, 0.04, settle, 30) / bond.full_price() * 1e4 * 365.0 / 30.0;
+    };
+    // Coupon income alone would favor the premium bond by hundreds of bp a year
+    EXPECT_NEAR(carry_return(0.08), carry_return(0.01), 0.25);
+}
+
+TEST(CarryTest, RejectsInvalidInputs) {
+    auto bond = make_bond();
+    bond.clean_price = 98.0;
+    EXPECT_THROW((void)calculate_carry(bond, 0.04, settle, -1), std::invalid_argument);
+    EXPECT_THROW((void)calculate_carry(bond, 0.04, settle, bond.maturity - settle),
+                 std::invalid_argument);
+    for (const double price : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        bond.clean_price = price;
+        EXPECT_THROW((void)calculate_carry(bond, 0.04, settle, 30), std::invalid_argument) << price;
+        EXPECT_FALSE(value_bond_from_price(bond, price, settle).success) << price;
+    }
 }
 
 TEST(RollDownTest, ZeroOnFlatCurve) {
@@ -169,6 +221,33 @@ TEST(RollDownTest, MatchesRepricingTheRolledBond) {
                 static_curve - unchanged_yield, 0.005);
 }
 
+// Upward sloping and anchored to the evaluation date instead of a fixed one
+class FloatingSlopedCurve : public ql::ZeroYieldStructure {
+public:
+    FloatingSlopedCurve() : ql::ZeroYieldStructure(0, ql::NullCalendar(), ql::Actual365Fixed()) {}
+    [[nodiscard]] auto maxDate() const -> ql::Date override { return ql::Date::maxDate(); }
+
+protected:
+    [[nodiscard]] auto zeroYieldImpl(ql::Time t) const -> ql::Rate override {
+        return 0.03 + 0.001 * t * t;
+    }
+};
+
+TEST(RollDownTest, ValuesFloatingCurvesOnTheSettlementDate) {
+    const auto bond = make_bond();
+    const CurveHandle curve(ql::ext::make_shared<FloatingSlopedCurve>());
+    const auto valuation = value_bond(bond, curve, settle);
+    ASSERT_TRUE(valuation.success) << valuation.error_message;
+
+    ql::Settings::instance().evaluationDate() = settle;
+    const double expected = calculate_roll_down(valuation, bond.maturity, curve, 90);
+    const ql::Date later = settle + 5 * ql::Years;
+    ql::Settings::instance().evaluationDate() = later;
+    EXPECT_DOUBLE_EQ(calculate_roll_down(valuation, bond.maturity, curve, 90), expected);
+    EXPECT_EQ(ql::Settings::instance().evaluationDate().value(), later);
+    ql::Settings::instance().resetEvaluationDate();
+}
+
 TEST(RollDownTest, RejectsInvalidInputs) {
     const auto bond = make_bond();
     const auto curve = flat_curve(0.04);
@@ -177,12 +256,16 @@ TEST(RollDownTest, RejectsInvalidInputs) {
                  std::invalid_argument);
     EXPECT_THROW((void)calculate_roll_down(valuation, bond.maturity, curve, -1),
                  std::invalid_argument);
+    auto undated = valuation;
+    undated.settlement_date = ql::Date();
+    EXPECT_THROW((void)calculate_roll_down(undated, bond.maturity, curve, 30),
+                 std::invalid_argument);
     valuation.success = false;
     EXPECT_THROW((void)calculate_roll_down(valuation, bond.maturity, curve, 30),
                  std::invalid_argument);
 }
 
-TEST(RankBondsTest, ScoreUsesCommonUnits) {
+TEST(RankBondsTest, ScoreIsAnnualizedReturnOverRepo) {
     const auto curve = sloped_curve(0.03, 0.001);
     auto bond = make_bond();
     set_market(bond, curve, 0.25);
@@ -193,30 +276,105 @@ TEST(RankBondsTest, ScoreUsesCommonUnits) {
     const auto& rv = ranked[0];
     ASSERT_TRUE(rv.success) << rv.error_message;
     EXPECT_NEAR(rv.z_spread, calculate_z_spread(bond, curve, settle), 1e-9);
-    EXPECT_NEAR(rv.carry, calculate_carry(bond, 0.03, 30), 1e-12);
-    EXPECT_NEAR(rv.score_bps,
-                rv.z_spread + (rv.carry + rv.roll_down) / bond.full_price() * 1e4 * 365.0 / 30.0,
+    EXPECT_NEAR(rv.carry, calculate_carry(bond, 0.03, settle, 30), 1e-12);
+    EXPECT_NEAR(rv.score_bps, (rv.carry + rv.roll_down) / bond.full_price() * 1e4 * 365.0 / 30.0,
                 1e-9);
 }
 
+TEST(RankBondsTest, CouponLevelDoesNotMatterOnAFlatCurve) {
+    const auto curve = flat_curve(0.04);
+    auto premium = make_bond("PREMIUM", 0.08);
+    auto discount = make_bond("DISCOUNT", 0.01);
+    set_market(premium, curve);
+    set_market(discount, curve);
+
+    const std::vector<Bond> bonds = {premium, discount};
+    const auto ranked = rank_bonds(bonds, curve, settle, 0.04);
+    ASSERT_EQ(ranked.size(), 2U);
+    ASSERT_TRUE(ranked[0].success && ranked[1].success);
+    EXPECT_NEAR(ranked[0].score_bps, ranked[1].score_bps, 0.25);
+    // Financing at the curve's own rate leaves only the ACT/360 repo day count
+    EXPECT_NEAR(ranked[0].score_bps, -400.0 * 5.0 / 360.0, 0.5);
+}
+
+TEST(RankBondsTest, SpreadIsScoredOnce) {
+    // The same bond 50bp cheaper earns 50bp a year more, not 100
+    const auto curve = flat_curve(0.04);
+    auto fair = make_bond("FAIR");
+    auto cheap = make_bond("CHEAP");
+    set_market(fair, curve);
+    set_market(cheap, flat_curve(0.045));
+
+    const std::vector<Bond> bonds = {fair, cheap};
+    const auto ranked = rank_bonds(bonds, curve, settle, 0.04);
+    ASSERT_EQ(ranked.size(), 2U);
+    EXPECT_EQ(ranked[0].cusip, "CHEAP");
+    EXPECT_NEAR(ranked[0].z_spread - ranked[1].z_spread, 50.0, 1e-3);
+    EXPECT_NEAR(ranked[0].score_bps - ranked[1].score_bps, 50.0, 1.0);
+}
+
 TEST(RankBondsTest, CarryCanOutweighASmallSpreadPickup) {
-    // CHEAP yields a few bp more; the premium bond carries far better per annum. Adding
-    // price points to bps would let the spread always win.
+    // Same coupon on a curve rising 10bp a year. CHEAP is a 3Y at a few bp of spread; LONG is
+    // a fairly priced 10Y that yields some 70bp more. Its carry should win.
     const auto curve = sloped_curve(0.03, 0.001);
-    auto cheap = make_bond("CHEAP", 0.01, ql::Date(15, ql::November, 2034));
-    auto carry = make_bond("CARRY", 0.08, ql::Date(15, ql::November, 2034));
+    auto cheap = make_bond("CHEAP", 0.04, ql::Date(15, ql::November, 2027));
+    auto carry = make_bond("LONG", 0.04, ql::Date(15, ql::November, 2034));
     set_market(cheap, curve, 0.10);
     set_market(carry, curve);
 
     const std::vector<Bond> bonds = {cheap, carry};
     const auto ranked = rank_bonds(bonds, curve, settle, 0.03);
     ASSERT_EQ(ranked.size(), 2U);
-    EXPECT_EQ(ranked[0].cusip, "CARRY");
+    EXPECT_EQ(ranked[0].cusip, "LONG");
     EXPECT_EQ(ranked[0].rank, 1);
-    EXPECT_LT(ranked[0].z_spread + ranked[0].carry + ranked[0].roll_down,
-              ranked[1].z_spread + ranked[1].carry + ranked[1].roll_down);
+    EXPECT_GT(ranked[0].carry, ranked[1].carry);
+    EXPECT_GT(ranked[1].z_spread, ranked[0].z_spread + 2.0);
     EXPECT_NEAR(ranked[0].rich_cheap_zscore, -1.0, 1e-9);
     EXPECT_NEAR(ranked[1].rich_cheap_zscore, 1.0, 1e-9);
+
+    // A wide enough spread wins it back
+    set_market(cheap, curve, 5.0);
+    const std::vector<Bond> wider = {cheap, carry};
+    EXPECT_EQ(rank_bonds(wider, curve, settle, 0.03)[0].cusip, "CHEAP");
+}
+
+TEST(RankBondsTest, UsesTheMarketPriceThroughout) {
+    // 10 points below the curve price: curve-based measures would be visibly different
+    const auto curve = sloped_curve(0.03, 0.001);
+    auto bond = make_bond();
+    set_market(bond, curve, 10.0);
+    const auto market = value_bond_from_price(bond, bond.clean_price, settle);
+    ASSERT_TRUE(market.success);
+
+    // Neither stale accrued interest nor a stale cached dirty price may leak in
+    auto stale = bond;
+    stale.accrued_interest = 0.0;
+    stale.dirty_price = 150.0;
+    for (const auto& input : {bond, stale}) {
+        const std::vector<Bond> bonds = {input};
+        const auto rv = rank_bonds(bonds, curve, settle, 0.03).at(0);
+        ASSERT_TRUE(rv.success) << rv.error_message;
+        EXPECT_NEAR(rv.roll_down, calculate_roll_down(market, bond.maturity, curve, 30), 1e-12);
+        EXPECT_NEAR(rv.score_bps,
+                    (rv.carry + rv.roll_down) / market.dirty_price * 1e4 * 365.0 / 30.0, 1e-9);
+    }
+}
+
+TEST(RankBondsTest, RejectsUnusablePrices) {
+    const auto curve = flat_curve(0.04);
+    std::vector<Bond> bonds;
+    for (const double price : {0.0, -5.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        bonds.push_back(make_bond());
+        bonds.back().clean_price = price;
+        bonds.back().accrued_interest = 10.0; // A positive full price does not rescue it
+        bonds.back().dirty_price = 100.0;
+    }
+    for (const auto& rv : rank_bonds(bonds, curve, settle, 0.04)) {
+        EXPECT_FALSE(rv.success);
+        EXPECT_EQ(rv.rank, 0);
+        EXPECT_NE(rv.error_message.find("price"), std::string::npos);
+    }
 }
 
 TEST(RankBondsTest, FailuresAreUnrankedAndLast) {
@@ -255,6 +413,7 @@ TEST(BondEvaluationDateTest, AlwaysRestored) {
     (void)value_bond(matured, curve, settle);
     (void)value_bond_from_price(bond, 100.0, settle);
     (void)calculate_z_spread(bond, curve, settle);
+    (void)calculate_carry(bond, 0.04, settle, 30);
     EXPECT_ANY_THROW((void)calculate_z_spread(matured, curve, settle));
     (void)rank_bonds(bonds, curve, settle, 0.04);
     EXPECT_EQ(ql::Settings::instance().evaluationDate().value(), original);
