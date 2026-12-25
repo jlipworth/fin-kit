@@ -2,14 +2,20 @@
 /// @brief Interest rate swap valuation using QuantLib
 ///
 /// Provides swap pricing, par rate calculation, and risk metrics.
+///
+/// Error handling: functions returning a struct never throw and report failure via
+/// `success` / `error_message`; functions returning bare numbers throw.
 
 module;
 
-#include <cmath>
+#include <exception>
+#include <map>
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 export module finkit.valuation:swap;
@@ -31,162 +37,178 @@ using finkit::types::OvernightIndex;
 struct SwapValuation {
     double npv{0.0};              // Net present value
     double par_rate{0.0};         // Fair fixed rate (decimal)
-    double fixed_leg_bpv{0.0};    // Basis point value of fixed leg
-    double floating_leg_bpv{0.0}; // BPV of floating leg
-    double dv01{0.0};             // Dollar value of 1bp parallel shift
+    double fixed_leg_bpv{0.0};    // Fixed leg NPV change for +1bp on the fixed rate
+    double floating_leg_bpv{0.0}; // Floating leg NPV change for +1bp on the floating spread
+    double dv01{0.0};             // NPV change for a +1bp parallel zero-curve shift
+                                  // (positive for a payer, negative for a receiver)
     double fixed_leg_npv{0.0};
     double floating_leg_npv{0.0};
     ql::Date effective_date;
     ql::Date maturity_date;
+
+    bool success{true}; // False if valuation failed; the measures are then all 0.0
+    string error_message;
 };
 
 /// OIS swap specification
 struct OISSwapSpec {
     Currency currency{Currency::USD};
-    OvernightIndex index{OvernightIndex::SOFR};
+    OvernightIndex index{OvernightIndex::SOFR}; // Must be the currency's OIS index
     double notional{1000000.0};
     double fixed_rate{0.0}; // As decimal (0.05 = 5%)
     int tenor_years{0};     // Tenor in years
     bool pay_fixed{true};   // True = pay fixed, receive float
 };
 
-/// Get QuantLib overnight index for currency
+/// Get QuantLib overnight index
 auto get_ql_overnight_index(OvernightIndex idx, const ql::Handle<ql::YieldTermStructure>& curve)
     -> ql::ext::shared_ptr<ql::OvernightIndex> {
-    switch (idx) {
-    case OvernightIndex::SOFR:
-        return ql::ext::make_shared<ql::Sofr>(curve);
-    case OvernightIndex::ESTR:
-        return ql::ext::make_shared<ql::Estr>(curve);
-    case OvernightIndex::SONIA:
-        return ql::ext::make_shared<ql::Sonia>(curve);
-    case OvernightIndex::TONAR:
-        return ql::ext::make_shared<ql::Tonar>(curve);
-    case OvernightIndex::AONIA:
-        return ql::ext::make_shared<ql::Aonia>(curve);
-    case OvernightIndex::CORRA:
-        return ql::ext::make_shared<ql::Corra>(curve);
-    case OvernightIndex::NZONIA:
-        return ql::ext::make_shared<ql::Nzocr>(curve);
-    default:
-        return ql::ext::make_shared<ql::Sofr>(curve);
-    }
+    return finkit::types::make_overnight_index(idx, curve);
 }
 
 /// Get calendar for currency
 auto get_calendar(Currency ccy) -> ql::Calendar {
-    switch (ccy) {
-    case Currency::USD:
-        return ql::UnitedStates(ql::UnitedStates::GovernmentBond);
-    case Currency::EUR:
-        return ql::TARGET();
-    case Currency::GBP:
-        return ql::UnitedKingdom();
-    case Currency::JPY:
-        return ql::Japan();
-    case Currency::CHF:
-        return ql::Switzerland();
-    case Currency::AUD:
-        return ql::Australia();
-    case Currency::CAD:
-        return ql::Canada();
-    case Currency::NZD:
-        return ql::NewZealand();
-    case Currency::SEK:
-        return ql::Sweden();
-    case Currency::NOK:
-        return ql::Norway();
-    default:
-        return ql::NullCalendar();
-    }
+    return finkit::types::get_convention(ccy).calendar;
 }
 
 /// Get day counter for currency OIS
 auto get_ois_day_counter(Currency ccy) -> ql::DayCounter {
-    switch (ccy) {
-    case Currency::GBP:
-    case Currency::JPY:
-    case Currency::AUD:
-    case Currency::CAD:
-    case Currency::NZD:
-        return ql::Actual365Fixed();
-    default:
-        return ql::Actual360();
-    }
+    return finkit::types::get_convention(ccy).day_count;
 }
+
+} // namespace finkit::valuation
+
+// Implementation details (not exported)
+namespace finkit::valuation::detail {
+
+/// Index and engine for one currency on one pair of curves, reusable across swaps
+class OISPricer {
+public:
+    OISPricer(Currency currency, OvernightIndex index,
+              const ql::Handle<ql::YieldTermStructure>& forecast_curve,
+              const ql::Handle<ql::YieldTermStructure>& discount_curve)
+        : settlement_days_(finkit::types::get_convention(currency).ois_settlement_days),
+          index_(finkit::types::make_overnight_index(index, forecast_curve)),
+          engine_(ql::ext::make_shared<ql::DiscountingSwapEngine>(discount_curve)) {
+        if (finkit::types::get_convention(currency).ois_index != index) {
+            throw std::invalid_argument(fmt::format("Overnight index {} does not match currency {}",
+                                                    index_->name(),
+                                                    finkit::types::currency_to_string(currency)));
+        }
+    }
+
+    /// Spot-starting swap with annual payments, settled per the currency's convention.
+    /// Fixed-leg day count and all calendars follow the overnight index.
+    [[nodiscard]] auto
+    make_swap(int tenor_years, double fixed_rate, double notional,
+              bool pay_fixed) const -> ql::ext::shared_ptr<ql::OvernightIndexedSwap> {
+        if (tenor_years <= 0) {
+            throw std::invalid_argument(
+                fmt::format("Swap tenor must be positive, got {}Y", tenor_years));
+        }
+        return ql::MakeOIS(ql::Period(tenor_years, ql::Years), index_, fixed_rate)
+            .withType(pay_fixed ? ql::Swap::Payer : ql::Swap::Receiver)
+            .withNominal(notional)
+            .withSettlementDays(static_cast<ql::Natural>(settlement_days_))
+            .withPricingEngine(engine_);
+    }
+
+    [[nodiscard]] auto make_swap(const OISSwapSpec& spec) const {
+        return make_swap(spec.tenor_years, spec.fixed_rate, spec.notional, spec.pay_fixed);
+    }
+
+private:
+    int settlement_days_;
+    ql::ext::shared_ptr<ql::OvernightIndex> index_;
+    ql::ext::shared_ptr<ql::PricingEngine> engine_;
+};
+
+/// The curve shifted up in parallel by 1bp (continuously compounded zero rates)
+[[nodiscard]] auto shift_up_1bp(const ql::Handle<ql::YieldTermStructure>& curve)
+    -> ql::Handle<ql::YieldTermStructure> {
+    if (curve.empty()) {
+        throw std::invalid_argument("Swap valuation requires a yield curve");
+    }
+    const ql::Handle<ql::Quote> spread(ql::ext::make_shared<ql::SimpleQuote>(0.0001));
+    return ql::Handle<ql::YieldTermStructure>(
+        ql::ext::make_shared<ql::ZeroSpreadedTermStructure>(curve, spread));
+}
+
+} // namespace finkit::valuation::detail
+
+export namespace finkit::valuation {
 
 /// Value an OIS swap
 /// @param spec Swap specification
 /// @param forecast_curve Curve for projecting floating rates
 /// @param discount_curve Curve for discounting (usually same as forecast for OIS)
 /// @param valuation_date Valuation date
-/// @return SwapValuation with NPV and risk metrics
-auto value_ois_swap(const OISSwapSpec& spec,
-                    const ql::Handle<ql::YieldTermStructure>& forecast_curve,
-                    const ql::Handle<ql::YieldTermStructure>& discount_curve,
-                    const ql::Date& valuation_date) -> SwapValuation {
-    SwapValuation result;
-
+/// @return SwapValuation with NPV and risk metrics; check `success`
+[[nodiscard]] auto value_ois_swap(const OISSwapSpec& spec,
+                                  const ql::Handle<ql::YieldTermStructure>& forecast_curve,
+                                  const ql::Handle<ql::YieldTermStructure>& discount_curve,
+                                  const ql::Date& valuation_date) -> SwapValuation {
     try {
-        ql::Settings::instance().evaluationDate() = valuation_date;
+        const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
 
-        ql::Calendar calendar = get_calendar(spec.currency);
-        ql::DayCounter day_counter = get_ois_day_counter(spec.currency);
+        const detail::OISPricer pricer(spec.currency, spec.index, forecast_curve, discount_curve);
+        const detail::OISPricer shifted_pricer(spec.currency, spec.index,
+                                               detail::shift_up_1bp(forecast_curve),
+                                               detail::shift_up_1bp(discount_curve));
+        const auto swap = pricer.make_swap(spec);
 
-        // Settlement: T+2 for most markets
-        int settlement_days = 2;
-        ql::Date effective = calendar.advance(valuation_date, settlement_days, ql::Days);
-        ql::Date maturity = calendar.advance(effective, spec.tenor_years, ql::Years);
-
-        result.effective_date = effective;
-        result.maturity_date = maturity;
-
-        // Get overnight index
-        auto ois_index = get_ql_overnight_index(spec.index, forecast_curve);
-
-        // Build OIS swap
-        ql::OvernightIndexedSwap::Type swap_type =
-            spec.pay_fixed ? ql::OvernightIndexedSwap::Payer : ql::OvernightIndexedSwap::Receiver;
-
-        ql::OvernightIndexedSwap swap(
-            swap_type, spec.notional,
-            ql::Schedule(effective, maturity, ql::Period(1, ql::Years), // Annual fixed payments
-                         calendar, ql::ModifiedFollowing, ql::ModifiedFollowing,
-                         ql::DateGeneration::Backward, false),
-            spec.fixed_rate, day_counter, ois_index);
-
-        // Set pricing engine
-        auto engine = ql::ext::make_shared<ql::DiscountingSwapEngine>(discount_curve);
-        swap.setPricingEngine(engine);
-
-        // Get values
-        result.npv = swap.NPV();
-        result.fixed_leg_npv = swap.fixedLegNPV();
-        result.floating_leg_npv = swap.overnightLegNPV();
-
-        // Calculate par rate
-        result.par_rate = swap.fairRate();
-
-        // Calculate BPV by bumping rate
-        double bump = 0.0001; // 1 bp
-
-        ql::OvernightIndexedSwap swap_bumped(
-            swap_type, spec.notional,
-            ql::Schedule(effective, maturity, ql::Period(1, ql::Years), calendar,
-                         ql::ModifiedFollowing, ql::ModifiedFollowing, ql::DateGeneration::Backward,
-                         false),
-            spec.fixed_rate + bump, day_counter, ois_index);
-        swap_bumped.setPricingEngine(engine);
-
-        result.fixed_leg_bpv = (swap_bumped.fixedLegNPV() - swap.fixedLegNPV()) / bump * 0.0001;
-        result.dv01 = std::abs(swap_bumped.NPV() - swap.NPV());
+        SwapValuation result;
+        result.effective_date = swap->startDate();
+        result.maturity_date = swap->maturityDate();
+        result.npv = swap->NPV();
+        result.fixed_leg_npv = swap->fixedLegNPV();
+        result.floating_leg_npv = swap->overnightLegNPV();
+        result.par_rate = swap->fairRate();
+        result.fixed_leg_bpv = swap->fixedLegBPS();
+        result.floating_leg_bpv = swap->overnightLegBPS();
+        result.dv01 = shifted_pricer.make_swap(spec)->NPV() - result.npv;
+        return result;
 
     } catch (const std::exception& e) {
         spdlog::warn("OIS swap valuation failed for {}Y tenor: {}", spec.tenor_years, e.what());
-        // Return default values on error
+        SwapValuation failed;
+        failed.success = false;
+        failed.error_message = e.what();
+        return failed;
     }
+}
 
-    return result;
+/// Generate par swap curve
+/// @param tenors Vector of tenors in years
+/// @param forecast_curve Projection curve
+/// @param discount_curve Discount curve
+/// @param currency Currency for conventions
+/// @param index Overnight index
+/// @param valuation_date Valuation date
+/// @return Vector of par rates corresponding to tenors
+/// @throws std::exception if any tenor cannot be priced
+[[nodiscard]] auto par_swap_curve(const vector<int>& tenors,
+                                  const ql::Handle<ql::YieldTermStructure>& forecast_curve,
+                                  const ql::Handle<ql::YieldTermStructure>& discount_curve,
+                                  Currency currency, OvernightIndex index,
+                                  const ql::Date& valuation_date) -> vector<double> {
+    const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
+    const detail::OISPricer pricer(currency, index, forecast_curve, discount_curve);
+
+    vector<double> rates;
+    rates.reserve(tenors.size());
+    for (const int tenor : tenors) {
+        rates.push_back(pricer.make_swap(tenor, 0.0, 1.0, true)->fairRate());
+    }
+    return rates;
+}
+
+/// Generate par swap curve, projecting and discounting on a single curve
+[[nodiscard]] auto par_swap_curve(const vector<int>& tenors,
+                                  const ql::Handle<ql::YieldTermStructure>& curve,
+                                  Currency currency, OvernightIndex index,
+                                  const ql::Date& valuation_date) -> vector<double> {
+    return par_swap_curve(tenors, curve, curve, currency, index, valuation_date);
 }
 
 /// Calculate par swap rate for given tenor
@@ -194,57 +216,57 @@ auto value_ois_swap(const OISSwapSpec& spec,
 /// @param forecast_curve Projection curve
 /// @param discount_curve Discount curve
 /// @param currency Currency for conventions
-/// @param valuation_date Valuation date
-/// @return Par swap rate as decimal
-auto par_swap_rate(int tenor_years, const ql::Handle<ql::YieldTermStructure>& forecast_curve,
-                   const ql::Handle<ql::YieldTermStructure>& discount_curve, Currency currency,
-                   OvernightIndex index, const ql::Date& valuation_date) -> double {
-    OISSwapSpec spec{.currency = currency,
-                     .index = index,
-                     .notional = 1000000.0,
-                     .fixed_rate = 0.0, // Will calculate par rate
-                     .tenor_years = tenor_years,
-                     .pay_fixed = true};
-
-    auto valuation = value_ois_swap(spec, forecast_curve, discount_curve, valuation_date);
-    return valuation.par_rate;
-}
-
-/// Generate par swap curve
-/// @param tenors Vector of tenors in years
-/// @param curve Yield curve
-/// @param currency Currency
 /// @param index Overnight index
 /// @param valuation_date Valuation date
-/// @return Vector of par rates corresponding to tenors
-auto par_swap_curve(const vector<int>& tenors, const ql::Handle<ql::YieldTermStructure>& curve,
-                    Currency currency, OvernightIndex index,
-                    const ql::Date& valuation_date) -> vector<double> {
-    vector<double> rates;
-    rates.reserve(tenors.size());
-
-    for (int tenor : tenors) {
-        rates.push_back(par_swap_rate(tenor, curve, curve, currency, index, valuation_date));
-    }
-
-    return rates;
+/// @return Par swap rate as decimal
+/// @throws std::exception if the swap cannot be priced
+[[nodiscard]] auto par_swap_rate(int tenor_years,
+                                 const ql::Handle<ql::YieldTermStructure>& forecast_curve,
+                                 const ql::Handle<ql::YieldTermStructure>& discount_curve,
+                                 Currency currency, OvernightIndex index,
+                                 const ql::Date& valuation_date) -> double {
+    return par_swap_curve({tenor_years}, forecast_curve, discount_curve, currency, index,
+                          valuation_date)
+        .front();
 }
 
 /// Calculate DV01 for a swap portfolio
 /// @param swaps Vector of swap specs (with current fixed rates)
 /// @param curve Yield curve
 /// @param valuation_date Valuation date
-/// @return Total portfolio DV01
-auto portfolio_dv01(const vector<OISSwapSpec>& swaps,
-                    const ql::Handle<ql::YieldTermStructure>& curve,
-                    const ql::Date& valuation_date) -> double {
-    double total_dv01 = 0.0;
-
-    for (const auto& spec : swaps) {
-        auto val = value_ois_swap(spec, curve, curve, valuation_date);
-        total_dv01 += spec.pay_fixed ? val.dv01 : -val.dv01;
+/// @return Portfolio NPV change for a +1bp parallel zero-curve shift
+/// @throws std::exception if any swap cannot be priced, rather than omitting its risk
+[[nodiscard]] auto portfolio_dv01(const vector<OISSwapSpec>& swaps,
+                                  const ql::Handle<ql::YieldTermStructure>& curve,
+                                  const ql::Date& valuation_date) -> double {
+    if (swaps.empty()) {
+        return 0.0;
     }
 
+    struct PricerPair {
+        detail::OISPricer base;
+        detail::OISPricer shifted;
+    };
+
+    const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
+    const auto shifted_curve = detail::shift_up_1bp(curve);
+    std::map<std::pair<Currency, OvernightIndex>, PricerPair> pricers;
+
+    double total_dv01 = 0.0;
+    for (const auto& spec : swaps) {
+        const auto key = std::pair{spec.currency, spec.index};
+        auto it = pricers.find(key);
+        if (it == pricers.end()) {
+            it = pricers
+                     .emplace(key,
+                              PricerPair{detail::OISPricer(spec.currency, spec.index, curve, curve),
+                                         detail::OISPricer(spec.currency, spec.index, shifted_curve,
+                                                           shifted_curve)})
+                     .first;
+        }
+        total_dv01 +=
+            it->second.shifted.make_swap(spec)->NPV() - it->second.base.make_swap(spec)->NPV();
+    }
     return total_dv01;
 }
 

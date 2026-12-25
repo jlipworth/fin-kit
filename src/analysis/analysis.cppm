@@ -1,18 +1,14 @@
 module;
 
-#include <algorithm>
-#include <cmath>
-#include <limits>
 #include <optional>
 #include <ql/quantlib.hpp>
-#include <spdlog/spdlog.h>
 #include <string>
 #include <vector>
 
 export module finkit.analysis;
 
 import finkit.types;
-import finkit.data;
+import finkit.basis;
 
 export namespace finkit::analysis {
 
@@ -31,277 +27,57 @@ using finkit::types::FuturesContract;
 using finkit::types::RepoRate;
 using finkit::types::TreasuryFuturesProduct;
 
-// ============================================================================
-// Conversion Factor Calculation (CME Standard)
-// Reference: CME "Calculating U.S. Treasury Futures Conversion Factors"
-// ============================================================================
-
-/// CME conversion factor for Treasury futures
-/// Assumes 6% yield, semiannual compounding
-/// Rounds maturity down to nearest quarter (3 months)
-auto conversion_factor(double coupon, const ql::Date& maturity,
-                       const ql::Date& delivery_date) -> double {
-    // Calculate months to maturity
-    int months_to_maturity = static_cast<int>((maturity - delivery_date) / 30.0);
-
-    // Round down to nearest quarter
-    int quarters = months_to_maturity / 3;
-    int rounded_months = quarters * 3;
-
-    // v = months in excess of whole years (0, 3, or 6 after rounding)
-    int v = rounded_months % 12;
-
-    // Adjust for odd first coupon (CME rule)
-    // If v > 6, subtract 6; if v <= 6, use v directly
-    int v_adj = (v > 6) ? v - 6 : v;
-
-    // z = rounded months / 12 (can be fractional)
-    double z = rounded_months / 12.0;
-
-    // n = whole years after z calculation
-    int n = static_cast<int>(z);
-
-    // a = 1/1.03 (semiannual discount at 6% annual)
-    constexpr double a = 1.0 / 1.03;
-
-    // CME formula:
-    // CF = a^(v/6) x [c/2 x (1 + a^2 + a^4 + ... + a^(2n)) + a^(2n)]
-    //      - c/2 x (6 - v)/6
-    //
-    // The summation simplifies to: (1 - a^(2n+2)) / (1 - a^2)
-    // But we use: c/2 x (1 + (1 - a^(2n)) / (1 - a^2)) + a^(2n)
-
-    double a_2n = std::pow(a, 2.0 * n);
-    double geometric_sum = (1.0 - a_2n) / (1.0 - a * a); // = (1-a^2n)/(1-a^2)
-
-    double cf = std::pow(a, static_cast<double>(v_adj) / 6.0) *
-                    (coupon / 2.0 * (1.0 + geometric_sum) + a_2n) -
-                coupon / 2.0 * (6.0 - v_adj) / 6.0;
-
-    return cf;
-}
-
-// ============================================================================
-// Basis Calculations
-// ============================================================================
-
-auto gross_basis(const Bond& bond, const FuturesContract& futures, double cf) -> double {
-    return bond.full_price() - futures.price * cf;
-}
-
-/// Convert basis to 32nds
-[[nodiscard]] constexpr auto to_32nds(double decimal_price) noexcept -> double {
-    return decimal_price * 32.0;
-}
-
-/// Implied repo rate calculation
-/// Formula: repo = ((Invoice / Purchase) - 1) x (360 / days)
-/// Uses ACT/360 day count convention
-auto implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
-                       const ql::Date& settle_date, const ql::Date& delivery_date,
-                       double accrued_at_delivery = 0.0) -> double {
-    // Invoice price = Futures x CF + Accrued at delivery
-    double invoice_price = futures.price * cf + accrued_at_delivery;
-
-    // Purchase price = Clean + Accrued at settlement
-    double purchase_price = bond.full_price();
-
-    // Days from settlement to delivery
-    int days = delivery_date - settle_date;
-    if (days <= 0)
-        return 0.0;
-
-    // Simple interest formula
-    double repo = ((invoice_price / purchase_price) - 1.0) * (360.0 / days);
-    return repo;
-}
-
-/// Carry calculation (financing cost minus coupon income)
-/// Carry = Financing cost - Coupon income
-/// For bonds with no interim coupon, carry = financing only
-auto carry_cost(const Bond& bond, double repo_rate, const ql::Date& settle_date,
-                const ql::Date& delivery_date, double interim_coupon = 0.0) -> double {
-    int days = delivery_date - settle_date;
-    double financing = bond.full_price() * repo_rate * days / 360.0;
-    return financing - interim_coupon;
-}
-
-/// Calculate interim coupon income (if coupon date falls in holding period)
-auto interim_coupon_income(const Bond& bond, const ql::Date& settle_date,
-                           const ql::Date& delivery_date) -> double {
-    // TODO: Check if a coupon payment date falls between settle and delivery
-    // If so, return coupon/2 x reinvestment factor
-    // For now, return 0 (conservative assumption)
-    (void)bond;
-    (void)settle_date;
-    (void)delivery_date;
-    return 0.0;
-}
-
-// ============================================================================
-// Deliverable Basket Analysis
-// ============================================================================
-
-auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
-                    const ql::Date& settle_date, double repo_rate) -> DeliverableBasket {
-    DeliverableBasket basket;
-    basket.futures = futures;
-    basket.settle_date = settle_date;
-    basket.analysis_date = settle_date;
-    basket.repo_rate = repo_rate;
-
-    double min_basis = std::numeric_limits<double>::max();
-    double max_basis = std::numeric_limits<double>::lowest();
-    double sum_basis = 0.0;
-    optional<string> ctd;
-
-    for (const auto& bond : bonds) {
-        BasisResult result;
-        result.cusip = bond.cusip;
-        result.futures_code = futures.code;
-
-        // Conversion factor
-        result.conversion_factor =
-            conversion_factor(bond.coupon, bond.maturity, futures.first_delivery);
-
-        // Invoice price at delivery
-        // TODO: Calculate accrued at delivery date properly
-        double accrued_at_delivery = bond.accrued_interest; // Simplified
-        result.invoice_price = futures.price * result.conversion_factor + accrued_at_delivery;
-
-        // Gross basis
-        result.gross_basis = gross_basis(bond, futures, result.conversion_factor);
-        result.gross_basis_32nds = to_32nds(result.gross_basis);
-
-        // Interim coupon income
-        result.coupon_income = interim_coupon_income(bond, settle_date, futures.first_delivery);
-
-        // Carry
-        result.carry =
-            carry_cost(bond, repo_rate, settle_date, futures.first_delivery, result.coupon_income);
-
-        // Net basis (BNOC)
-        result.net_basis = result.gross_basis - result.carry;
-        result.net_basis_32nds = to_32nds(result.net_basis);
-
-        // Implied repo
-        result.implied_repo =
-            implied_repo_rate(bond, futures, result.conversion_factor, settle_date,
-                              futures.first_delivery, accrued_at_delivery);
-
-        // Hedge ratio: CF x (Futures DV01 / Cash DV01)
-        // Simplified: just CF for now
-        result.hedge_ratio = result.conversion_factor;
-
-        result.is_ctd = false;
-
-        // Track statistics
-        sum_basis += result.net_basis;
-        if (result.net_basis < min_basis) {
-            min_basis = result.net_basis;
-            ctd = bond.cusip;
-        }
-        if (result.net_basis > max_basis) {
-            max_basis = result.net_basis;
-        }
-
-        basket.bonds.push_back(result);
-    }
-
-    // Sort by net basis and assign ranks
-    std::sort(basket.bonds.begin(), basket.bonds.end(),
-              [](const BasisResult& a, const BasisResult& b) { return a.net_basis < b.net_basis; });
-
-    for (size_t i = 0; i < basket.bonds.size(); ++i) {
-        basket.bonds[i].ctd_rank = static_cast<int>(i + 1);
-    }
-
-    // Mark CTD and populate CTD summary fields
-    basket.ctd_cusip = ctd;
-    if (!basket.bonds.empty()) {
-        basket.bonds[0].is_ctd = true;
-        basket.ctd_gross_basis_32nds = basket.bonds[0].gross_basis_32nds;
-        basket.ctd_net_basis_32nds = basket.bonds[0].net_basis_32nds;
-        basket.ctd_implied_repo = basket.bonds[0].implied_repo;
-    }
-
-    // Summary statistics
-    basket.min_net_basis = min_basis;
-    basket.max_net_basis = max_basis;
-    basket.avg_net_basis = bonds.empty() ? 0.0 : sum_basis / static_cast<double>(bonds.size());
-
-    return basket;
-}
-
-// ============================================================================
-// Delivery Option Valuation (Stubs)
-// See: docs/INPUT_REQUIREMENTS.md Section 1.5
-// ============================================================================
-
-/// TODO: Implement delivery option models
-/// These require yield curve vol and potentially Monte Carlo
-auto value_delivery_options(const DeliverableBasket& /* basket */,
-                            const ql::Handle<ql::YieldTermStructure>& /* curve */,
-                            double /* yield_vol */) -> DeliveryOptionValues {
-    spdlog::warn("value_delivery_options: Not yet implemented");
-    return DeliveryOptionValues{0.0, 0.0, 0.0, 0.0};
-}
+// Treasury basis analytics live in finkit.basis; re-exported for existing callers
+using finkit::basis::accrued_interest_at;
+using finkit::basis::analyze_basket;
+using finkit::basis::carry_cost;
+using finkit::basis::conversion_factor;
+using finkit::basis::gross_basis;
+using finkit::basis::implied_repo_rate;
+using finkit::basis::interim_coupon_income;
+using finkit::basis::to_32nds;
+using finkit::basis::value_delivery_options;
 
 // ============================================================================
 // QuantLib-based Bond Analytics
+//
+// Accrual starts at `issue_date` when given, otherwise at the last regular coupon
+// date on or before settlement. Invalid inputs raise an exception.
 // ============================================================================
 
-auto price_bond(double coupon, const ql::Date& maturity, const ql::Date& settle_date,
-                const ql::Handle<ql::YieldTermStructure>& curve) -> double {
-    ql::Settings::instance().evaluationDate() = settle_date;
-
-    ql::Schedule schedule(settle_date, maturity, ql::Period(ql::Semiannual),
-                          ql::UnitedStates(ql::UnitedStates::GovernmentBond), ql::Unadjusted,
-                          ql::Unadjusted, ql::DateGeneration::Backward, false);
-
-    ql::FixedRateBond bond(0,     // settlement days (already on settle_date)
-                           100.0, // face amount
-                           schedule, vector<double>{coupon},
-                           ql::ActualActual(ql::ActualActual::Bond));
-
-    auto engine = ql::ext::make_shared<ql::DiscountingBondEngine>(curve);
-    bond.setPricingEngine(engine);
-
+/// Clean price of a Treasury from a discount curve
+[[nodiscard]] auto price_bond(double coupon, const ql::Date& maturity, const ql::Date& settle_date,
+                              const ql::Handle<ql::YieldTermStructure>& curve,
+                              const ql::Date& issue_date = ql::Date()) -> double {
+    const finkit::types::ScopedEvaluationDate evaluation_date(settle_date);
+    auto bond =
+        finkit::types::make_treasury_bond(coupon, maturity, issue_date, ql::Date(), settle_date);
+    bond.setPricingEngine(ql::ext::make_shared<ql::DiscountingBondEngine>(curve));
     return bond.cleanPrice();
 }
 
-/// Calculate yield to maturity from price
-auto yield_from_price(double coupon, const ql::Date& maturity, const ql::Date& settle_date,
-                      double clean_price) -> double {
-    ql::Settings::instance().evaluationDate() = settle_date;
-
-    ql::Schedule schedule(settle_date, maturity, ql::Period(ql::Semiannual),
-                          ql::UnitedStates(ql::UnitedStates::GovernmentBond), ql::Unadjusted,
-                          ql::Unadjusted, ql::DateGeneration::Backward, false);
-
-    ql::FixedRateBond bond(0, 100.0, schedule, vector<double>{coupon},
-                           ql::ActualActual(ql::ActualActual::Bond));
-
-    // QuantLib 1.40+ uses Bond::Price struct
-    ql::Bond::Price price(clean_price, ql::Bond::Price::Clean);
-    return bond.yield(price, ql::ActualActual(ql::ActualActual::Bond), ql::Compounded,
-                      ql::Semiannual);
+/// Calculate yield to maturity from clean price
+[[nodiscard]] auto yield_from_price(double coupon, const ql::Date& maturity,
+                                    const ql::Date& settle_date, double clean_price,
+                                    const ql::Date& issue_date = ql::Date()) -> double {
+    const finkit::types::ScopedEvaluationDate evaluation_date(settle_date);
+    const auto bond =
+        finkit::types::make_treasury_bond(coupon, maturity, issue_date, ql::Date(), settle_date);
+    return bond.yield(ql::Bond::Price(clean_price, ql::Bond::Price::Clean),
+                      ql::ActualActual(ql::ActualActual::Bond), ql::Compounded, ql::Semiannual,
+                      settle_date);
 }
 
 /// Calculate modified duration
-auto modified_duration(double coupon, const ql::Date& maturity, const ql::Date& settle_date,
-                       double yield) -> double {
-    ql::Settings::instance().evaluationDate() = settle_date;
-
-    ql::Schedule schedule(settle_date, maturity, ql::Period(ql::Semiannual),
-                          ql::UnitedStates(ql::UnitedStates::GovernmentBond), ql::Unadjusted,
-                          ql::Unadjusted, ql::DateGeneration::Backward, false);
-
-    ql::FixedRateBond bond(0, 100.0, schedule, vector<double>{coupon},
-                           ql::ActualActual(ql::ActualActual::Bond));
-
+[[nodiscard]] auto modified_duration(double coupon, const ql::Date& maturity,
+                                     const ql::Date& settle_date, double yield,
+                                     const ql::Date& issue_date = ql::Date()) -> double {
+    const finkit::types::ScopedEvaluationDate evaluation_date(settle_date);
+    const auto bond =
+        finkit::types::make_treasury_bond(coupon, maturity, issue_date, ql::Date(), settle_date);
     return ql::BondFunctions::duration(bond, yield, ql::ActualActual(ql::ActualActual::Bond),
-                                       ql::Compounded, ql::Semiannual, ql::Duration::Modified);
+                                       ql::Compounded, ql::Semiannual, ql::Duration::Modified,
+                                       settle_date);
 }
 
 } // namespace finkit::analysis

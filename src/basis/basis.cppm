@@ -2,11 +2,14 @@ module;
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <cstddef>
+#include <exception>
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 export module finkit.basis;
@@ -49,194 +52,237 @@ using finkit::types::string_to_currency;
 // Reference: CME "Calculating U.S. Treasury Futures Conversion Factors"
 // ============================================================================
 
-/// CME conversion factor for Treasury futures
-/// Assumes 6% yield, semiannual compounding
-/// Rounds maturity down to nearest quarter (3 months)
-auto conversion_factor(double coupon, const ql::Date& maturity,
-                       const ql::Date& delivery_date) -> double {
-    // Calculate months to maturity
-    int months_to_maturity = static_cast<int>((maturity - delivery_date) / 30.0);
+/// CME conversion factor for Treasury futures (6% yield, semiannual compounding)
+///
+/// Time to maturity is measured in complete calendar months from the first day of
+/// the delivery month, then rounded down to the nearest month for TU and FV or the
+/// nearest quarter for TY, TN, US and WN. The product defaults to quarterly rounding.
+///
+/// Returns the unrounded factor; CME publishes it to four decimals. Returns 0.0 if
+/// the bond has matured by `delivery_date`, since it cannot be delivered.
+[[nodiscard]] auto
+conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& delivery_date,
+                  TreasuryFuturesProduct product = TreasuryFuturesProduct::TY) -> double {
+    if (maturity <= delivery_date) {
+        return 0.0;
+    }
 
-    // Round down to nearest quarter
-    int quarters = months_to_maturity / 3;
-    int rounded_months = quarters * 3;
+    // The delivery month starts on the 1st, so the maturity's day of month never
+    // leaves a partial month to subtract
+    const int months =
+        12 * (maturity.year() - delivery_date.year()) +
+        (static_cast<int>(maturity.month()) - static_cast<int>(delivery_date.month()));
 
-    // v = months in excess of whole years (0, 3, or 6 after rounding)
-    int v = rounded_months % 12;
+    const bool monthly_rounding =
+        product == TreasuryFuturesProduct::TU || product == TreasuryFuturesProduct::FV;
+    const int rounded_months = monthly_rounding ? months : (months / 3) * 3;
 
-    // Adjust for odd first coupon (CME rule)
-    // If v > 6, subtract 6; if v <= 6, use v directly
-    int v_adj = (v > 6) ? v - 6 : v;
+    const int n = rounded_months / 12;   // Whole years
+    const int z = rounded_months % 12;   // Remaining months
+    const int v = (z < 7) ? z : (z - 6); // Months to the next coupon
 
-    // z = rounded months / 12 (can be fractional)
-    double z = rounded_months / 12.0;
+    constexpr double a = 1.0 / 1.03; // Semiannual discount factor at 6%
 
-    // n = whole years after z calculation
-    int n = static_cast<int>(z);
+    // c: discounted principal, d: annuity of the semiannual coupons after the first
+    const double c_term = std::pow(a, (z < 7) ? 2 * n : 2 * n + 1);
+    const double d = (coupon / 0.06) * (1.0 - c_term);
 
-    // a = 1/1.03 (semiannual discount at 6% annual)
-    constexpr double a = 1.0 / 1.03;
-
-    // CME formula:
-    // CF = a^(v/6) x [c/2 x (1 + a^2 + a^4 + ... + a^(2n)) + a^(2n)]
-    //      - c/2 x (6 - v)/6
-    //
-    // The summation simplifies to: (1 - a^(2n+2)) / (1 - a^2)
-    // But we use: c/2 x (1 + (1 - a^(2n)) / (1 - a^2)) + a^(2n)
-
-    double a_2n = std::pow(a, 2.0 * n);
-    double geometric_sum = (1.0 - a_2n) / (1.0 - a * a); // = (1-a^2n)/(1-a^2)
-
-    double cf = std::pow(a, static_cast<double>(v_adj) / 6.0) *
-                    (coupon / 2.0 * (1.0 + geometric_sum) + a_2n) -
-                coupon / 2.0 * (6.0 - v_adj) / 6.0;
-
-    return cf;
+    return std::pow(a, v / 6.0) * (coupon / 2.0 + c_term + d) - (coupon / 2.0) * (6.0 - v) / 6.0;
 }
 
 /// Calculate gross basis
-/// Gross Basis = Cash Price - (Futures Price x Conversion Factor)
-auto gross_basis(const Bond& bond, const FuturesContract& futures, double cf) -> double {
-    return bond.full_price() - futures.price * cf;
+/// Gross Basis = Clean Cash Price - (Futures Price x Conversion Factor)
+[[nodiscard]] auto gross_basis(const Bond& bond, const FuturesContract& futures,
+                               double cf) -> double {
+    return bond.clean_price - futures.price * cf;
 }
 
 /// Convert basis to 32nds (standard quoting convention)
-auto to_32nds(double decimal_price) -> double {
+[[nodiscard]] constexpr auto to_32nds(double decimal_price) noexcept -> double {
     return decimal_price * 32.0;
 }
 
-/// Implied repo rate calculation
-/// Formula: repo = ((Invoice / Purchase) - 1) x (360 / days)
-/// Uses ACT/360 day count convention
-auto implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
-                       const ql::Date& settle_date, const ql::Date& delivery_date,
-                       double accrued_at_delivery = 0.0) -> double {
-    // Invoice price = Futures x CF + Accrued at delivery
-    double invoice_price = futures.price * cf + accrued_at_delivery;
+/// Accrued interest per 100 face on `date`, from the bond's coupon schedule
+[[nodiscard]] auto accrued_interest_at(const Bond& bond, const ql::Date& date) -> double {
+    return finkit::types::make_treasury_bond(bond.coupon, bond.maturity, bond.issue_date,
+                                             bond.first_coupon_date, date)
+        .accruedAmount(date);
+}
 
-    // Purchase price = Clean + Accrued at settlement
-    double purchase_price = bond.full_price();
-
-    // Days from settlement to delivery
-    int days = delivery_date - settle_date;
-    if (days <= 0)
+/// Coupons per 100 face received while holding from settlement to delivery.
+///
+/// Counts coupon dates after `settle_date` up to and including `delivery_date`,
+/// each reinvested to delivery at `reinvestment_rate` (simple interest, ACT/360).
+[[nodiscard]] auto interim_coupon_income(const Bond& bond, const ql::Date& settle_date,
+                                         const ql::Date& delivery_date,
+                                         double reinvestment_rate = 0.0) -> double {
+    if (delivery_date <= settle_date) {
         return 0.0;
+    }
 
-    // Simple interest formula
-    double repo = ((invoice_price / purchase_price) - 1.0) * (360.0 / days);
-    return repo;
+    const auto ql_bond = finkit::types::make_treasury_bond(
+        bond.coupon, bond.maturity, bond.issue_date, bond.first_coupon_date, settle_date);
+
+    double income = 0.0;
+    for (const auto& cashflow : ql_bond.cashflows()) {
+        const ql::Date pay_date = cashflow->date();
+        if (pay_date <= settle_date || pay_date > delivery_date) {
+            continue;
+        }
+        // Skip the redemption, which is not a coupon
+        if (ql::ext::dynamic_pointer_cast<ql::Coupon>(cashflow)) {
+            const double days = static_cast<double>(delivery_date - pay_date);
+            income += cashflow->amount() * (1.0 + reinvestment_rate * days / 360.0);
+        }
+    }
+    return income;
 }
 
-/// Carry calculation (financing cost minus coupon income)
-/// Carry = Financing cost - Coupon income
-/// For bonds with no interim coupon, carry = financing only
-auto carry_cost(const Bond& bond, double repo_rate, const ql::Date& settle_date,
-                const ql::Date& delivery_date, double interim_coupon = 0.0) -> double {
-    int days = delivery_date - settle_date;
-    double financing = bond.full_price() * repo_rate * days / 360.0;
-    return financing - interim_coupon;
+/// Implied repo rate (simple interest, ACT/360)
+///
+/// repo = ((Futures x CF + Accrued at delivery + Coupons) / Purchase - 1) x 360 / days
+///
+/// Accrued at delivery and interim coupons (without reinvestment income) are derived
+/// from the bond's schedule unless supplied. Returns 0.0 when delivery is not after
+/// settlement or the purchase price is not positive.
+[[nodiscard]] auto implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
+                                     const ql::Date& settle_date, const ql::Date& delivery_date,
+                                     optional<double> accrued_at_delivery = std::nullopt,
+                                     optional<double> interim_coupons = std::nullopt) -> double {
+    const auto days = delivery_date - settle_date;
+    const double purchase_price = bond.full_price();
+    if (days <= 0 || purchase_price <= 0.0) {
+        return 0.0;
+    }
+
+    const double accrued =
+        accrued_at_delivery ? *accrued_at_delivery : accrued_interest_at(bond, delivery_date);
+    const double coupons = interim_coupons
+                               ? *interim_coupons
+                               : interim_coupon_income(bond, settle_date, delivery_date);
+    const double proceeds = futures.price * cf + accrued + coupons;
+
+    return (proceeds / purchase_price - 1.0) * (360.0 / static_cast<double>(days));
 }
 
-/// Calculate interim coupon income (if coupon date falls in holding period)
-auto interim_coupon_income(const Bond& bond, const ql::Date& settle_date,
-                           const ql::Date& delivery_date) -> double {
-    // TODO: Check if a coupon payment date falls between settle and delivery
-    // If so, return coupon/2 x reinvestment factor
-    // For now, return 0 (conservative assumption)
-    (void)bond;
-    (void)settle_date;
-    (void)delivery_date;
-    return 0.0;
+/// Carry to delivery: coupon carry minus financing cost, in price points
+///
+/// carry = (Accrued at delivery - Accrued at settlement + Coupons) - Financing
+///
+/// Positive when the position earns more than it costs to finance, so that
+/// net basis = gross basis - carry. Accrued at delivery and interim coupons
+/// (reinvested at `repo_rate`) are derived from the bond's schedule unless supplied.
+[[nodiscard]] auto carry_cost(const Bond& bond, double repo_rate, const ql::Date& settle_date,
+                              const ql::Date& delivery_date,
+                              optional<double> interim_coupons = std::nullopt,
+                              optional<double> accrued_at_delivery = std::nullopt) -> double {
+    const auto days = delivery_date - settle_date;
+    if (days <= 0) {
+        return 0.0;
+    }
+
+    const double accrued =
+        accrued_at_delivery ? *accrued_at_delivery : accrued_interest_at(bond, delivery_date);
+    const double coupons = interim_coupons
+                               ? *interim_coupons
+                               : interim_coupon_income(bond, settle_date, delivery_date, repo_rate);
+
+    // Take settlement accrued from the financed price, so a cached dirty price that
+    // disagrees with accrued_interest cannot break the no-arbitrage identity
+    const double accrued_at_settle = bond.full_price() - bond.clean_price;
+    const double financing = bond.full_price() * repo_rate * static_cast<double>(days) / 360.0;
+
+    return (accrued - accrued_at_settle + coupons) - financing;
 }
 
 /// Analyze a deliverable basket for a futures contract
-auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
-                    const ql::Date& settle_date, double repo_rate) -> DeliverableBasket {
+///
+/// Assumes delivery on the first delivery day, or on `settle_date` if later. Bonds
+/// that cannot be analyzed are listed in `skipped_cusips` and left out of the ranking
+/// and summary statistics.
+[[nodiscard]] auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
+                                  const ql::Date& settle_date,
+                                  double repo_rate) -> DeliverableBasket {
     DeliverableBasket basket;
     basket.futures = futures;
     basket.settle_date = settle_date;
     basket.analysis_date = settle_date;
     basket.repo_rate = repo_rate;
+    basket.bonds.reserve(bonds.size());
 
-    double min_basis = std::numeric_limits<double>::max();
-    double max_basis = std::numeric_limits<double>::lowest();
-    double sum_basis = 0.0;
-    optional<string> ctd;
+    const ql::Date delivery_date = std::max(settle_date, futures.first_delivery);
 
     for (const auto& bond : bonds) {
-        BasisResult result;
-        result.cusip = bond.cusip;
-        result.futures_code = futures.code;
+        try {
+            if (bond.maturity <= delivery_date) {
+                throw std::invalid_argument("bond matures on or before delivery");
+            }
 
-        // Conversion factor
-        result.conversion_factor =
-            conversion_factor(bond.coupon, bond.maturity, futures.first_delivery);
+            BasisResult result;
+            result.cusip = bond.cusip;
+            result.futures_code = futures.code;
 
-        // Invoice price at delivery
-        // TODO: Calculate accrued at delivery date properly
-        double accrued_at_delivery = bond.accrued_interest; // Simplified
-        result.invoice_price = futures.price * result.conversion_factor + accrued_at_delivery;
+            result.conversion_factor = conversion_factor(bond.coupon, bond.maturity,
+                                                         futures.first_delivery, futures.product);
 
-        // Gross basis
-        result.gross_basis = gross_basis(bond, futures, result.conversion_factor);
-        result.gross_basis_32nds = to_32nds(result.gross_basis);
+            const double accrued_at_delivery = accrued_interest_at(bond, delivery_date);
+            result.invoice_price = futures.price * result.conversion_factor + accrued_at_delivery;
 
-        // Interim coupon income
-        result.coupon_income = interim_coupon_income(bond, settle_date, futures.first_delivery);
+            result.gross_basis = gross_basis(bond, futures, result.conversion_factor);
+            result.gross_basis_32nds = to_32nds(result.gross_basis);
 
-        // Carry
-        result.carry =
-            carry_cost(bond, repo_rate, settle_date, futures.first_delivery, result.coupon_income);
+            result.coupon_income =
+                interim_coupon_income(bond, settle_date, delivery_date, repo_rate);
+            result.carry = carry_cost(bond, repo_rate, settle_date, delivery_date,
+                                      result.coupon_income, accrued_at_delivery);
 
-        // Net basis (BNOC)
-        result.net_basis = result.gross_basis - result.carry;
-        result.net_basis_32nds = to_32nds(result.net_basis);
+            // Net basis (BNOC)
+            result.net_basis = result.gross_basis - result.carry;
+            result.net_basis_32nds = to_32nds(result.net_basis);
 
-        // Implied repo
-        result.implied_repo =
-            implied_repo_rate(bond, futures, result.conversion_factor, settle_date,
-                              futures.first_delivery, accrued_at_delivery);
+            result.implied_repo =
+                implied_repo_rate(bond, futures, result.conversion_factor, settle_date,
+                                  delivery_date, accrued_at_delivery, result.coupon_income);
 
-        // Hedge ratio: CF x (Futures DV01 / Cash DV01)
-        // Simplified: just CF for now
-        result.hedge_ratio = result.conversion_factor;
+            // Hedge ratio: CF x (Futures DV01 / Cash DV01)
+            // Simplified: just CF for now
+            result.hedge_ratio = result.conversion_factor;
 
-        result.is_ctd = false;
-
-        // Track statistics
-        sum_basis += result.net_basis;
-        if (result.net_basis < min_basis) {
-            min_basis = result.net_basis;
-            ctd = bond.cusip;
+            // A NaN would break the strict weak ordering of the sort below
+            if (!std::isfinite(result.net_basis)) {
+                throw std::invalid_argument("non-finite net basis");
+            }
+            basket.bonds.push_back(std::move(result));
+        } catch (const std::exception& e) {
+            spdlog::warn("Skipping {} in {} basket: {}", bond.cusip, futures.code, e.what());
+            basket.skipped_cusips.push_back(bond.cusip);
         }
-        if (result.net_basis > max_basis) {
-            max_basis = result.net_basis;
-        }
+    }
 
-        basket.bonds.push_back(result);
+    if (basket.bonds.empty()) {
+        return basket;
     }
 
     // Sort by net basis and assign ranks
     std::sort(basket.bonds.begin(), basket.bonds.end(),
               [](const BasisResult& a, const BasisResult& b) { return a.net_basis < b.net_basis; });
 
-    for (size_t i = 0; i < basket.bonds.size(); ++i) {
+    double sum_basis = 0.0;
+    for (std::size_t i = 0; i < basket.bonds.size(); ++i) {
         basket.bonds[i].ctd_rank = static_cast<int>(i + 1);
+        sum_basis += basket.bonds[i].net_basis;
     }
 
-    // Mark CTD and populate CTD summary fields
-    basket.ctd_cusip = ctd;
-    if (!basket.bonds.empty()) {
-        basket.bonds[0].is_ctd = true;
-        basket.ctd_gross_basis_32nds = basket.bonds[0].gross_basis_32nds;
-        basket.ctd_net_basis_32nds = basket.bonds[0].net_basis_32nds;
-        basket.ctd_implied_repo = basket.bonds[0].implied_repo;
-    }
+    auto& ctd = basket.bonds.front();
+    ctd.is_ctd = true;
+    basket.ctd_cusip = ctd.cusip;
+    basket.ctd_gross_basis_32nds = ctd.gross_basis_32nds;
+    basket.ctd_net_basis_32nds = ctd.net_basis_32nds;
+    basket.ctd_implied_repo = ctd.implied_repo;
 
-    // Summary statistics
-    basket.min_net_basis = min_basis;
-    basket.max_net_basis = max_basis;
-    basket.avg_net_basis = bonds.empty() ? 0.0 : sum_basis / static_cast<double>(bonds.size());
+    basket.min_net_basis = basket.bonds.front().net_basis;
+    basket.max_net_basis = basket.bonds.back().net_basis;
+    basket.avg_net_basis = sum_basis / static_cast<double>(basket.bonds.size());
 
     return basket;
 }
@@ -247,11 +293,17 @@ auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
 // ============================================================================
 
 /// Calculate CIP basis from FX forward and interest rates
-/// CIP: F/S = (1 + r_quote x t) / (1 + r_base x t)
+///
+/// CIP: F/S = (1 + r_quote x t_quote) / (1 + r_base x t_base), where each year
+/// fraction uses its own currency's day count.
 /// Basis = implied_r_quote - actual_r_quote
-auto calculate_cip_basis(const FXSpot& spot, const FXForward& forward,
-                         const InterestRate& rate_base,
-                         const InterestRate& rate_quote) -> CIPBasisResult {
+///
+/// Bid rates are what a lender earns and ask rates what a borrower pays. When the
+/// inputs cannot define a basis (non-positive tenor, spot, forward or base growth
+/// factor), returns `is_valid == false` with zero measures.
+[[nodiscard]] auto calculate_cip_basis(const FXSpot& spot, const FXForward& forward,
+                                       const InterestRate& rate_base,
+                                       const InterestRate& rate_quote) -> CIPBasisResult {
 
     CIPBasisResult result;
     result.base = spot.base;
@@ -260,67 +312,73 @@ auto calculate_cip_basis(const FXSpot& spot, const FXForward& forward,
     result.start_date = spot.spot_date;
     result.end_date = forward.value_date;
 
-    // Year fraction using quote currency convention
-    auto convention = get_convention(spot.quote);
-    result.year_fraction = convention.day_count.yearFraction(spot.spot_date, forward.value_date);
+    const double t_base =
+        get_convention(spot.base).day_count.yearFraction(spot.spot_date, forward.value_date);
+    const double t_quote =
+        get_convention(spot.quote).day_count.yearFraction(spot.spot_date, forward.value_date);
+    result.year_fraction = t_quote;
 
     result.fx_spot = spot.mid;
     result.fx_forward = forward.outright_mid;
     result.rate_base = rate_base.rate_mid;
     result.rate_quote = rate_quote.rate_mid;
+    result.arb_direction = "none";
 
-    double t = result.year_fraction;
-    double S = spot.mid;
-    double F = forward.outright_mid;
-    double r_b = rate_base.rate_mid;
-    double r_q = rate_quote.rate_mid;
+    const double r_q = rate_quote.rate_mid;
+    const double base_growth = 1.0 + rate_base.rate_mid * t_base;
+
+    // Negated so that NaN inputs are rejected too
+    if (!(t_base > 0.0 && t_quote > 0.0 && spot.mid > 0.0 && spot.bid > 0.0 && spot.ask > 0.0 &&
+          forward.outright_mid > 0.0 && forward.outright_bid > 0.0 && forward.outright_ask > 0.0 &&
+          base_growth > 0.0)) {
+        result.theoretical_forward = spot.mid;
+        return result;
+    }
+    result.is_valid = true;
 
     // Theoretical forward (CIP condition)
-    result.theoretical_forward = S * (1.0 + r_q * t) / (1.0 + r_b * t);
+    result.theoretical_forward = spot.mid * (1.0 + r_q * t_quote) / base_growth;
 
-    // Implied quote currency rate from forward
-    // F/S = (1 + r_q_implied x t) / (1 + r_b x t)
-    // r_q_implied = ((F/S) x (1 + r_b x t) - 1) / t
-    double implied_r_q = ((F / S) * (1.0 + r_b * t) - 1.0) / t;
+    // Quote rate earned by swapping into base, investing there and swapping back
+    const auto implied_quote_rate = [&](double fwd, double spot_rate, double base_rate) {
+        return ((fwd / spot_rate) * (1.0 + base_rate * t_base) - 1.0) / t_quote;
+    };
 
     // CIP basis = implied - actual
-    result.cip_basis_bps = (implied_r_q - r_q) * 10000.0;
-    result.annualized_basis = implied_r_q - r_q;
+    result.annualized_basis =
+        implied_quote_rate(forward.outright_mid, spot.mid, rate_base.rate_mid) - r_q;
+    result.cip_basis_bps = result.annualized_basis * 10000.0;
 
-    // Transaction cost adjusted basis (using worst-case rates)
-    // For positive basis arbitrage: borrow base (pay ask), lend quote (receive bid)
-    double implied_bid =
-        ((forward.outright_bid / spot.ask) * (1.0 + rate_base.rate_ask * t) - 1.0) / t;
-    double implied_ask =
-        ((forward.outright_ask / spot.bid) * (1.0 + rate_base.rate_bid * t) - 1.0) / t;
+    // Synthetic quote lending: buy base at spot ask, lend it at the base bid, sell it
+    // forward at the forward bid. Funded by borrowing quote at the ask.
+    const double implied_bid =
+        implied_quote_rate(forward.outright_bid, spot.ask, rate_base.rate_bid);
+    // Synthetic quote borrowing: borrow base at the ask, sell it at spot bid, buy it
+    // back at the forward ask. The proceeds are lent in quote at the bid.
+    const double implied_ask =
+        implied_quote_rate(forward.outright_ask, spot.bid, rate_base.rate_ask);
 
     result.basis_bid = (implied_bid - rate_quote.rate_ask) * 10000.0;
     result.basis_ask = (implied_ask - rate_quote.rate_bid) * 10000.0;
     result.round_trip_cost_bps = result.basis_ask - result.basis_bid;
 
-    // Arbitrage analysis
-    // If basis_bid > 0: borrow base, lend quote, sell forward -> profit
-    // If basis_ask < 0: borrow quote, lend base, buy forward -> profit
-    if (result.basis_bid > 0) {
-        result.is_exploitable = true;
-        result.arb_direction = "borrow_base_lend_quote";
-        result.arb_pnl_per_million = result.basis_bid * 100.0; // $100 per bp per $1M
-    } else if (result.basis_ask < 0) {
+    // 1bp on 1M is 100 per year, earned over the tenor
+    if (result.basis_bid > 0.0) {
         result.is_exploitable = true;
         result.arb_direction = "borrow_quote_lend_base";
-        result.arb_pnl_per_million = -result.basis_ask * 100.0;
-    } else {
-        result.is_exploitable = false;
-        result.arb_direction = "none";
-        result.arb_pnl_per_million = 0.0;
+        result.arb_pnl_per_million = result.basis_bid * 100.0 * t_quote;
+    } else if (result.basis_ask < 0.0) {
+        result.is_exploitable = true;
+        result.arb_direction = "borrow_base_lend_quote";
+        result.arb_pnl_per_million = -result.basis_ask * 100.0 * t_quote;
     }
 
     return result;
 }
 
 /// Calculate CIP basis from FX swap
-auto calculate_cip_basis(const FXSwap& swap, const InterestRate& rate_base,
-                         const InterestRate& rate_quote) -> CIPBasisResult {
+[[nodiscard]] auto calculate_cip_basis(const FXSwap& swap, const InterestRate& rate_base,
+                                       const InterestRate& rate_quote) -> CIPBasisResult {
 
     // Convert FX swap to spot + forward
     FXSpot spot;
@@ -342,32 +400,33 @@ auto calculate_cip_basis(const FXSwap& swap, const InterestRate& rate_base,
     return calculate_cip_basis(spot, forward, rate_base, rate_quote);
 }
 
-/// Implied funding rate via cross-currency basis swap
-auto implied_funding_rate(const XCCYBasisSwap& xccy, double domestic_ois_rate) -> double {
-    // If you fund in USD and swap to EUR:
-    // Effective EUR rate = USD OIS + xccy basis
-    // (Sign depends on which leg has the spread)
-    if (xccy.spread_on_base_leg) {
-        return domestic_ois_rate + xccy.basis_spread / 10000.0;
-    } else {
-        return domestic_ois_rate - xccy.basis_spread / 10000.0;
-    }
+/// Synthetic domestic funding rate via a cross-currency basis swap
+///
+/// `domestic_ois_rate` and the result are both in the swap's quote (USD) currency.
+/// Borrow the base currency at its OIS rate and swap the proceeds into quote: the swap
+/// pays us the base floating leg and we pay the quote floating leg.
+/// - Spread on the base leg: we receive base OIS + b, so the cost is domestic OIS - b.
+/// - Spread on the quote leg: we pay domestic OIS + b.
+///
+/// A negative basis on the base leg therefore makes synthetic USD dearer than OIS,
+/// matching a positive `cip_basis_bps`. The conversion of b between the two currencies'
+/// annuities is ignored.
+[[nodiscard]] auto implied_funding_rate(const XCCYBasisSwap& xccy,
+                                        double domestic_ois_rate) -> double {
+    const double spread = xccy.basis_spread / 10000.0;
+    return xccy.spread_on_base_leg ? domestic_ois_rate - spread : domestic_ois_rate + spread;
 }
 
 /// Analyze CIP basis across all G10 USD pairs for a given tenor
-auto analyze_g10_basis(const ql::Date& as_of, const string& tenor, const vector<FXSpot>& spots,
-                       const vector<FXForward>& forwards, const vector<InterestRate>& rates,
-                       const InterestRate& usd_rate) -> G10BasisSnapshot {
+/// Pairs with missing or unusable quotes are left out of the snapshot
+[[nodiscard]] auto analyze_g10_basis(const ql::Date& as_of, const string& tenor,
+                                     const vector<FXSpot>& spots, const vector<FXForward>& forwards,
+                                     const vector<InterestRate>& rates,
+                                     const InterestRate& usd_rate) -> G10BasisSnapshot {
 
     G10BasisSnapshot snapshot;
     snapshot.as_of = as_of;
     snapshot.tenor = tenor;
-
-    double max_basis = std::numeric_limits<double>::lowest();
-    double min_basis = std::numeric_limits<double>::max();
-    double sum_basis = 0.0;
-    double sum_sq_basis = 0.0;
-    int count = 0;
 
     for (const auto& [base_ccy, quote_ccy] : g10_pairs()) {
         // Find matching spot
@@ -392,30 +451,43 @@ auto analyze_g10_basis(const ql::Date& as_of, const string& tenor, const vector<
             continue;
 
         auto result = calculate_cip_basis(*spot_it, *fwd_it, *rate_it, usd_rate);
-        snapshot.basis_by_pair.push_back(result);
-
-        double basis = result.cip_basis_bps;
-        sum_basis += basis;
-        sum_sq_basis += basis * basis;
-        count++;
-
-        string pair_str = currency_to_string(base_ccy) + currency_to_string(quote_ccy);
-        if (basis > max_basis) {
-            max_basis = basis;
-            snapshot.richest_pair = pair_str;
+        if (!result.is_valid) {
+            spdlog::warn("Skipping {}{} {} CIP basis: unusable quotes",
+                         currency_to_string(base_ccy), currency_to_string(quote_ccy), tenor);
+            continue;
         }
-        if (basis < min_basis) {
-            min_basis = basis;
-            snapshot.cheapest_pair = pair_str;
-        }
+        snapshot.basis_by_pair.push_back(std::move(result));
     }
 
-    if (count > 0) {
-        snapshot.avg_basis_bps = sum_basis / count;
-        double variance =
-            (sum_sq_basis / count) - (snapshot.avg_basis_bps * snapshot.avg_basis_bps);
-        snapshot.basis_dispersion = std::sqrt(std::max(0.0, variance));
+    const auto& pairs = snapshot.basis_by_pair;
+    if (pairs.empty()) {
+        return snapshot;
     }
+
+    const auto [cheapest, richest] = std::minmax_element(
+        pairs.begin(), pairs.end(), [](const CIPBasisResult& a, const CIPBasisResult& b) {
+            return a.cip_basis_bps < b.cip_basis_bps;
+        });
+    const auto pair_name = [](const CIPBasisResult& pair) {
+        return currency_to_string(pair.base) + currency_to_string(pair.quote);
+    };
+    snapshot.cheapest_pair = pair_name(*cheapest);
+    snapshot.richest_pair = pair_name(*richest);
+
+    const auto count = static_cast<double>(pairs.size());
+    double sum = 0.0;
+    for (const auto& pair : pairs) {
+        sum += pair.cip_basis_bps;
+    }
+    snapshot.avg_basis_bps = sum / count;
+
+    // Center before squaring: E[x^2] - E[x]^2 cancels when the dispersion is small
+    double sum_sq_dev = 0.0;
+    for (const auto& pair : pairs) {
+        const double deviation = pair.cip_basis_bps - snapshot.avg_basis_bps;
+        sum_sq_dev += deviation * deviation;
+    }
+    snapshot.basis_dispersion = std::sqrt(sum_sq_dev / count);
 
     return snapshot;
 }
@@ -427,14 +499,14 @@ auto analyze_g10_basis(const ql::Date& as_of, const string& tenor, const vector<
 struct IndexBasisResult {
     string index_symbol; // e.g., "SPX"
     string futures_code; // e.g., "ESH5"
-    double index_level;
-    double futures_price;
-    double theoretical_basis; // Dividend-adjusted fair value
-    double actual_basis;      // Market basis
-    double mispricing_bps;
-    double implied_financing_rate;
-    double dividend_yield;
-    int days_to_expiry;
+    double index_level{0.0};
+    double futures_price{0.0};
+    double theoretical_basis{0.0}; // Dividend-adjusted fair value
+    double actual_basis{0.0};      // Market basis
+    double mispricing_bps{0.0};
+    double implied_financing_rate{0.0};
+    double dividend_yield{0.0};
+    int days_to_expiry{0};
 };
 
 /// Calculate index futures basis (SPX vs ES, NDX vs NQ, etc.)
@@ -454,11 +526,11 @@ auto calculate_index_basis(const string& /* index_symbol */, double /* index_lev
 
 struct ETFBasisResult {
     string etf_symbol; // e.g., "SPY"
-    double etf_price;
-    double nav; // Net Asset Value
-    double premium_discount_pct;
-    double implied_tracking_error;
-    bool is_significant; // Outside normal bid-ask
+    double etf_price{0.0};
+    double nav{0.0}; // Net Asset Value
+    double premium_discount_pct{0.0};
+    double implied_tracking_error{0.0};
+    bool is_significant{false}; // Outside normal bid-ask
 };
 
 /// Calculate ETF premium/discount vs NAV

@@ -1,12 +1,16 @@
 module;
 
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <ql/quantlib.hpp>
+#include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 export module finkit.types;
@@ -46,40 +50,174 @@ enum class OvernightIndex {
     SWESTR  // SEK - Swedish krona Short Term Rate
 };
 
-// Currency conventions table
+/// Build the QuantLib index for an overnight rate.
+/// This is the single source of truth for each index's fixing calendar and day
+/// count; `get_convention()` derives both from here. Throws on an unknown index
+/// rather than substituting another currency's rate.
+[[nodiscard]] auto make_overnight_index(OvernightIndex index,
+                                        const ql::Handle<ql::YieldTermStructure>& curve = {})
+    -> ql::ext::shared_ptr<ql::OvernightIndex> {
+    switch (index) {
+    case OvernightIndex::SOFR:
+        return ql::ext::make_shared<ql::Sofr>(curve);
+    case OvernightIndex::ESTR:
+        return ql::ext::make_shared<ql::Estr>(curve);
+    case OvernightIndex::SONIA:
+        return ql::ext::make_shared<ql::Sonia>(curve);
+    case OvernightIndex::TONAR:
+        return ql::ext::make_shared<ql::Tonar>(curve);
+    case OvernightIndex::SARON:
+        return ql::ext::make_shared<ql::Saron>(curve);
+    case OvernightIndex::AONIA:
+        return ql::ext::make_shared<ql::Aonia>(curve);
+    case OvernightIndex::CORRA:
+        return ql::ext::make_shared<ql::Corra>(curve);
+    case OvernightIndex::NZONIA:
+        return ql::ext::make_shared<ql::Nzocr>(curve);
+    case OvernightIndex::NOWA:
+        // QuantLib has no NOWA class. Norges Bank publishes NOWA on ACT/365
+        // (unlike NIBOR, which is ACT/360).
+        return ql::ext::make_shared<ql::OvernightIndex>("NOWA", 0, ql::NOKCurrency(), ql::Norway(),
+                                                        ql::Actual365Fixed(), curve);
+    case OvernightIndex::SWESTR:
+        return ql::ext::make_shared<ql::Swestr>(curve);
+    }
+    throw std::invalid_argument("Unknown overnight index");
+}
+
+/// Market conventions for a currency's FX and OIS markets
 struct CurrencyConvention {
-    Currency currency;
-    OvernightIndex ois_index;
-    ql::DayCounter day_count;
-    int spot_lag;    // T+1 for CAD, T+2 for others
-    double pip_size; // 0.0001 for most, 0.01 for JPY
+    Currency currency{Currency::USD};
+    OvernightIndex ois_index{OvernightIndex::SOFR};
+    ql::DayCounter day_count;   // Overnight index / OIS day count
+    int spot_lag{2};            // FX spot lag: T+1 for CAD, T+2 for others
+    double pip_size{0.0001};    // 0.0001 for most, 0.01 for JPY
+    int ois_settlement_days{2}; // OIS effective-date lag: 0 for GBP, 1 for CAD, 2 for others
+    ql::Calendar calendar;      // Overnight index fixing calendar
 };
 
 /// Get market convention for a currency
-[[nodiscard]] auto get_convention(Currency ccy) -> CurrencyConvention {
-    switch (ccy) {
-    case Currency::USD:
-        return {ccy, OvernightIndex::SOFR, ql::Actual360(), 2, 0.0001};
-    case Currency::EUR:
-        return {ccy, OvernightIndex::ESTR, ql::Actual360(), 2, 0.0001};
-    case Currency::GBP:
-        return {ccy, OvernightIndex::SONIA, ql::Actual365Fixed(), 2, 0.0001};
-    case Currency::JPY:
-        return {ccy, OvernightIndex::TONAR, ql::Actual365Fixed(), 2, 0.01};
-    case Currency::CHF:
-        return {ccy, OvernightIndex::SARON, ql::Actual360(), 2, 0.0001};
-    case Currency::AUD:
-        return {ccy, OvernightIndex::AONIA, ql::Actual365Fixed(), 2, 0.0001};
-    case Currency::CAD:
-        return {ccy, OvernightIndex::CORRA, ql::Actual365Fixed(), 1, 0.0001};
-    case Currency::NZD:
-        return {ccy, OvernightIndex::NZONIA, ql::Actual365Fixed(), 2, 0.0001};
-    case Currency::NOK:
-        return {ccy, OvernightIndex::NOWA, ql::Actual360(), 2, 0.0001};
-    case Currency::SEK:
-        return {ccy, OvernightIndex::SWESTR, ql::Actual360(), 2, 0.0001};
+[[nodiscard]] auto get_convention(Currency ccy) -> const CurrencyConvention& {
+    static const auto conventions = [] {
+        const auto make = [](Currency currency, OvernightIndex index, int spot_lag, double pip_size,
+                             int ois_settlement_days) {
+            const auto ql_index = make_overnight_index(index);
+            return CurrencyConvention{
+                .currency = currency,
+                .ois_index = index,
+                .day_count = ql_index->dayCounter(),
+                .spot_lag = spot_lag,
+                .pip_size = pip_size,
+                .ois_settlement_days = ois_settlement_days,
+                .calendar = ql_index->fixingCalendar(),
+            };
+        };
+        // Ordered as the Currency enum
+        return std::array{
+            make(Currency::USD, OvernightIndex::SOFR, 2, 0.0001, 2),
+            make(Currency::EUR, OvernightIndex::ESTR, 2, 0.0001, 2),
+            make(Currency::GBP, OvernightIndex::SONIA, 2, 0.0001, 0),
+            make(Currency::JPY, OvernightIndex::TONAR, 2, 0.01, 2),
+            make(Currency::CHF, OvernightIndex::SARON, 2, 0.0001, 2),
+            make(Currency::AUD, OvernightIndex::AONIA, 2, 0.0001, 2),
+            make(Currency::CAD, OvernightIndex::CORRA, 1, 0.0001, 1),
+            make(Currency::NZD, OvernightIndex::NZONIA, 2, 0.0001, 2),
+            make(Currency::NOK, OvernightIndex::NOWA, 2, 0.0001, 2),
+            make(Currency::SEK, OvernightIndex::SWESTR, 2, 0.0001, 2),
+        };
+    }();
+    const auto index = static_cast<std::size_t>(ccy);
+    if (index >= conventions.size()) {
+        throw std::invalid_argument("Unknown currency");
     }
-    return {Currency::USD, OvernightIndex::SOFR, ql::Actual360(), 2, 0.0001};
+    return conventions[index];
+}
+
+// ============================================================================
+// QuantLib Helpers
+// ============================================================================
+
+/// Sets the global QuantLib evaluation date for the current scope and restores
+/// the previous one on exit, including when an exception unwinds.
+///
+/// A previously unset (floating "today") date is restored as unset instead of
+/// being pinned. The setting is process-wide, so concurrent pricing still needs
+/// external synchronization.
+class ScopedEvaluationDate {
+public:
+    explicit ScopedEvaluationDate(const ql::Date& target)
+        : previous_(ql::Settings::instance().evaluationDate().value()) {
+        // Writing notifies every live QuantLib observer, so skip no-op writes
+        if (previous_ != target) {
+            ql::Settings::instance().evaluationDate() = target;
+        }
+    }
+
+    ~ScopedEvaluationDate() {
+        try {
+            if (ql::Settings::instance().evaluationDate().value() != previous_) {
+                ql::Settings::instance().evaluationDate() = previous_;
+            }
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // The date is stored before observers are notified; an observer that
+            // fails to update must not terminate the program from a destructor.
+        }
+    }
+
+    ScopedEvaluationDate(const ScopedEvaluationDate&) = delete;
+    auto operator=(const ScopedEvaluationDate&) -> ScopedEvaluationDate& = delete;
+    ScopedEvaluationDate(ScopedEvaluationDate&&) = delete;
+    auto operator=(ScopedEvaluationDate&&) -> ScopedEvaluationDate& = delete;
+
+private:
+    ql::Date previous_;
+};
+
+/// Build a semiannual ACT/ACT Treasury note/bond (100 face, unadjusted dates).
+///
+/// Coupon dates roll backward from maturity, sticking to month-end when the
+/// maturity is a month-end. Accrual starts at `issue_date`; if that is unset, it
+/// starts at the last regular coupon date on or before `as_of`.
+/// `first_coupon_date` is honored when it lies between issue and maturity, which
+/// is what distinguishes a long first coupon from a short one. Throws if the bond has
+/// matured by `as_of`, or if neither `issue_date` nor `as_of` is set.
+[[nodiscard]] auto make_treasury_bond(double coupon, const ql::Date& maturity,
+                                      const ql::Date& issue_date, const ql::Date& first_coupon_date,
+                                      const ql::Date& as_of) -> ql::FixedRateBond {
+    const ql::Date unset;
+    if (maturity == unset) {
+        throw std::invalid_argument("Treasury bond requires a maturity date");
+    }
+    if (as_of != unset && as_of >= maturity) {
+        throw std::invalid_argument("Treasury bond has matured");
+    }
+
+    const bool end_of_month = ql::Date::isEndOfMonth(maturity);
+    // Settlement and payment dates are taken as given, not business-day adjusted
+    const ql::Calendar calendar = ql::NullCalendar();
+
+    ql::Date effective = issue_date;
+    if (issue_date == unset) {
+        if (as_of == unset) {
+            throw std::invalid_argument("Treasury bond requires an issue date or an as-of date");
+        }
+        int months = 0;
+        do {
+            months += 6;
+            effective =
+                calendar.advance(maturity, -months, ql::Months, ql::Unadjusted, end_of_month);
+        } while (effective > as_of);
+    }
+
+    const bool has_first_coupon =
+        first_coupon_date != unset && first_coupon_date > effective && first_coupon_date < maturity;
+
+    ql::Schedule schedule(effective, maturity, ql::Period(ql::Semiannual), calendar, ql::Unadjusted,
+                          ql::Unadjusted, ql::DateGeneration::Backward, end_of_month,
+                          has_first_coupon ? first_coupon_date : unset);
+
+    return ql::FixedRateBond(0, 100.0, schedule, vector<double>{coupon},
+                             ql::ActualActual(ql::ActualActual::Bond), ql::Unadjusted, 100.0);
 }
 
 // ============================================================================
@@ -128,15 +266,25 @@ enum class AssetClass { Equity, Bond, Future, FX, Option, Swap, ETF, Index, Comm
     return "???";
 }
 
-[[nodiscard]] auto string_to_currency(const string& s) -> optional<Currency> {
-    static const std::unordered_map<string, Currency> map = {
-        {"USD", Currency::USD}, {"EUR", Currency::EUR}, {"GBP", Currency::GBP},
-        {"JPY", Currency::JPY}, {"CHF", Currency::CHF}, {"AUD", Currency::AUD},
-        {"CAD", Currency::CAD}, {"NZD", Currency::NZD}, {"NOK", Currency::NOK},
+[[nodiscard]] auto string_to_currency(std::string_view s) -> optional<Currency> {
+    static constexpr std::array<std::pair<std::string_view, Currency>, 10> currencies{{
+        {"USD", Currency::USD},
+        {"EUR", Currency::EUR},
+        {"GBP", Currency::GBP},
+        {"JPY", Currency::JPY},
+        {"CHF", Currency::CHF},
+        {"AUD", Currency::AUD},
+        {"CAD", Currency::CAD},
+        {"NZD", Currency::NZD},
+        {"NOK", Currency::NOK},
         {"SEK", Currency::SEK},
-    };
-    auto it = map.find(s);
-    return it != map.end() ? optional{it->second} : std::nullopt;
+    }};
+    for (const auto& [code, currency] : currencies) {
+        if (code == s) {
+            return currency;
+        }
+    }
+    return std::nullopt;
 }
 
 // ============================================================================
@@ -145,37 +293,37 @@ enum class AssetClass { Equity, Bond, Future, FX, Option, Swap, ETF, Index, Comm
 // ============================================================================
 
 struct FXSpot {
-    Currency base;  // e.g., EUR
-    Currency quote; // e.g., USD (EURUSD)
-    double mid;
-    double bid;
-    double ask;
+    Currency base{Currency::USD};  // e.g., EUR
+    Currency quote{Currency::USD}; // e.g., USD (EURUSD)
+    double mid{0.0};
+    double bid{0.0};
+    double ask{0.0};
     ql::Date spot_date; // Settlement date (typically T+2)
     ql::Date as_of;     // Quote timestamp
 };
 
 struct FXForward {
-    Currency base;
-    Currency quote;
+    Currency base{Currency::USD};
+    Currency quote{Currency::USD};
     string tenor; // ON, TN, SN, 1W, 1M, 3M, 6M, 1Y, etc.
 
-    double forward_points_mid; // In pips
-    double forward_points_bid;
-    double forward_points_ask;
+    double forward_points_mid{0.0}; // In pips
+    double forward_points_bid{0.0};
+    double forward_points_ask{0.0};
 
-    double outright_mid; // Spot + points
-    double outright_bid;
-    double outright_ask;
+    double outright_mid{0.0}; // Spot + points
+    double outright_bid{0.0};
+    double outright_ask{0.0};
 
-    ql::Date value_date;   // Forward settlement
-    double spot_reference; // Spot rate used for points
+    ql::Date value_date;        // Forward settlement
+    double spot_reference{0.0}; // Spot rate used for points
 };
 
 struct FXSwap {
-    Currency base;
-    Currency quote;
-    double spot_rate;
-    double forward_points;
+    Currency base{Currency::USD};
+    Currency quote{Currency::USD};
+    double spot_rate{0.0};
+    double forward_points{0.0};
     ql::Date near_date; // Near leg (typically spot)
     ql::Date far_date;  // Far leg
 };
@@ -185,24 +333,24 @@ struct FXSwap {
 // ============================================================================
 
 struct InterestRate {
-    Currency currency;
+    Currency currency{Currency::USD};
     string tenor;
-    double rate_mid;
-    double rate_bid;
-    double rate_ask;
+    double rate_mid{0.0};
+    double rate_bid{0.0};
+    double rate_ask{0.0};
     ql::DayCounter day_count;
-    enum class Type { OIS, Repo, Deposit, LIBOR } rate_type;
+    enum class Type { OIS, Repo, Deposit, LIBOR } rate_type{Type::OIS};
     ql::Date as_of;
 };
 
 struct XCCYBasisSwap {
-    Currency base;            // Non-USD leg
-    Currency quote;           // USD leg
-    string tenor;             // 1Y, 2Y, 5Y, 10Y, 30Y
-    double basis_spread;      // Spread in bps
-    bool spread_on_base_leg;  // True if spread on non-USD leg
-    string base_float_index;  // e.g., "ESTR"
-    string quote_float_index; // e.g., "SOFR"
+    Currency base{Currency::USD};   // Non-USD leg
+    Currency quote{Currency::USD};  // USD leg
+    string tenor;                   // 1Y, 2Y, 5Y, 10Y, 30Y
+    double basis_spread{0.0};       // Spread in bps
+    bool spread_on_base_leg{false}; // True if spread on non-USD leg
+    string base_float_index;        // e.g., "ESTR"
+    string quote_float_index;       // e.g., "SOFR"
 };
 
 // ============================================================================
@@ -212,16 +360,16 @@ struct XCCYBasisSwap {
 
 struct SOFRFixing {
     ql::Date fixing_date; // Publication date
-    double rate;          // Overnight rate (e.g., 0.053 for 5.3%)
+    double rate{0.0};     // Overnight rate (e.g., 0.053 for 5.3%)
 };
 
 enum class SOFRFuturesType { SR1, SR3 };
 
 struct SOFRFuture {
     string contract_code; // e.g., "SFRZ4"
-    SOFRFuturesType type;
-    double price;             // Quote (100 - rate)
-    double implied_rate;      // 100 - price
+    SOFRFuturesType type{SOFRFuturesType::SR3};
+    double price{0.0};        // Quote (100 - rate)
+    double implied_rate{0.0}; // 100 - price
     ql::Date reference_start; // Start of averaging period
     ql::Date reference_end;   // End of averaging period
     ql::Date last_trade_date;
@@ -229,8 +377,8 @@ struct SOFRFuture {
 };
 
 struct OISQuote {
-    string tenor; // e.g., "1Y", "5Y", "10Y"
-    double rate;  // Quoted fixed rate
+    string tenor;     // e.g., "1Y", "5Y", "10Y"
+    double rate{0.0}; // Quoted fixed rate
     ql::Date as_of;
     ql::Date effective_date; // Swap start
     ql::Date maturity_date;  // Swap end
@@ -238,7 +386,7 @@ struct OISQuote {
 
 struct FOMCMeeting {
     ql::Date meeting_date;
-    bool has_press_conference;
+    bool has_press_conference{false};
     optional<double> implied_move; // Market-implied rate change
 };
 
@@ -277,13 +425,13 @@ struct Bond {
     string isin;  // 12-character ISIN (optional)
 
     // Static data (from reference)
-    double coupon;              // Annual coupon rate (e.g., 0.04375)
+    double coupon{0.0};         // Annual coupon rate (e.g., 0.04375)
     ql::Date maturity;          // Maturity date
     ql::Date issue_date;        // Original issue date
     ql::Date first_coupon_date; // First coupon payment date
 
     // Market data (point-in-time)
-    double clean_price;           // Quoted price (excludes accrued)
+    double clean_price{0.0};      // Quoted price (excludes accrued)
     double accrued_interest{0.0}; // Accrued interest per 100 face
 
     // Calculated (optional, for caching)
@@ -314,21 +462,21 @@ enum class TreasuryFuturesProduct {
 struct FuturesContract {
     // Identifiers
     string code; // e.g., "TYH5" for 10Y Mar 2025
-    TreasuryFuturesProduct product;
+    TreasuryFuturesProduct product{TreasuryFuturesProduct::TY};
 
     // Market data
-    double price; // Futures price (in 32nds decimal)
+    double price{0.0}; // Futures price (in 32nds decimal)
 
     // Contract specifications
     ql::Date first_delivery;      // First day of delivery month
     ql::Date last_delivery;       // Last delivery day
     ql::Date last_trade;          // Last trading day
-    double notional;              // $100,000 or $200,000
+    double notional{0.0};         // $100,000 or $200,000
     double tick_size{1.0 / 32.0}; // Minimum price increment
 
     // Deliverable grade specifications (maturity range in years)
-    double min_maturity_years; // e.g., 6.5 for TY
-    double max_maturity_years; // e.g., 10.0 for TY
+    double min_maturity_years{0.0}; // e.g., 6.5 for TY
+    double max_maturity_years{0.0}; // e.g., 10.0 for TY
 };
 
 // ============================================================================
@@ -337,9 +485,9 @@ struct FuturesContract {
 
 struct RepoRate {
     ql::Date as_of;
-    double gc_rate;                // General collateral rate
+    double gc_rate{0.0};           // General collateral rate
     optional<double> special_rate; // Issue-specific (if on special)
-    double term_days;              // Term of repo (days to delivery)
+    double term_days{0.0};         // Term of repo (days to delivery)
     double haircut{0.02};          // Typical 2% haircut
 };
 
@@ -354,21 +502,21 @@ struct BasisResult {
     string futures_code;
 
     // Conversion factor (CME 6% yield assumption)
-    double conversion_factor;
+    double conversion_factor{0.0};
 
     // Basis measures (in 32nds for standard quoting)
-    double gross_basis;       // Cash - (Futures x CF)
-    double net_basis;         // Gross basis - Carry (BNOC)
-    double gross_basis_32nds; // Gross basis in 32nds
-    double net_basis_32nds;   // Net basis in 32nds
+    double gross_basis{0.0};       // Cash - (Futures x CF)
+    double net_basis{0.0};         // Gross basis - Carry (BNOC)
+    double gross_basis_32nds{0.0}; // Gross basis in 32nds
+    double net_basis_32nds{0.0};   // Net basis in 32nds
 
     // Repo and carry
-    double implied_repo;  // Implied repo rate (annualized)
-    double carry;         // Cost of carry to delivery
-    double coupon_income; // Interim coupon if any
+    double implied_repo{0.0};  // Implied repo rate (annualized)
+    double carry{0.0};         // Coupon carry minus financing to delivery
+    double coupon_income{0.0}; // Interim coupons, reinvested to delivery
 
     // Invoice calculation
-    double invoice_price; // Futures x CF + Accrued at delivery
+    double invoice_price{0.0}; // Futures x CF + Accrued at delivery
 
     // CTD determination
     bool is_ctd{false}; // Cheapest to deliver flag
@@ -383,20 +531,21 @@ struct DeliverableBasket {
     FuturesContract futures;
     ql::Date settle_date;
     ql::Date analysis_date;
-    double repo_rate;
+    double repo_rate{0.0};
 
     vector<BasisResult> bonds;
     optional<string> ctd_cusip;
+    vector<string> skipped_cusips; // Not analyzable: matured by delivery or bad inputs
 
     // CTD summary in 32nds (for convenient access)
     double ctd_gross_basis_32nds{0.0};
     double ctd_net_basis_32nds{0.0};
     double ctd_implied_repo{0.0};
 
-    // Summary statistics
-    double avg_net_basis;
-    double min_net_basis;
-    double max_net_basis;
+    // Summary statistics (0.0 when no bond could be analyzed)
+    double avg_net_basis{0.0};
+    double min_net_basis{0.0};
+    double max_net_basis{0.0};
 };
 
 // ============================================================================
@@ -405,33 +554,36 @@ struct DeliverableBasket {
 // ============================================================================
 
 struct CIPBasisResult {
-    Currency base;
-    Currency quote;
+    Currency base{Currency::USD};
+    Currency quote{Currency::USD};
     string tenor;
     ql::Date start_date;
     ql::Date end_date;
-    double year_fraction;
+    double year_fraction{0.0}; // Quote currency day count
 
     // Input rates used
-    double fx_spot;
-    double fx_forward;
-    double rate_base;  // OIS rate in base currency
-    double rate_quote; // OIS rate in quote currency
+    double fx_spot{0.0};
+    double fx_forward{0.0};
+    double rate_base{0.0};  // OIS rate in base currency
+    double rate_quote{0.0}; // OIS rate in quote currency
 
     // CIP calculation
-    double theoretical_forward; // F = S x (1 + r_q x t) / (1 + r_b x t)
-    double cip_basis_bps;       // (Implied_r - Actual_r) x 10000
-    double annualized_basis;
+    double theoretical_forward{0.0}; // F = S x (1 + r_q x t) / (1 + r_b x t)
+    double cip_basis_bps{0.0};       // (Implied_r - Actual_r) x 10000
+    double annualized_basis{0.0};
 
     // Transaction cost analysis
-    double basis_bid;           // Using bid rates
-    double basis_ask;           // Using ask rates
-    double round_trip_cost_bps; // Bid-ask spread in bps
+    double basis_bid{0.0};           // > 0: borrow quote, lend base is profitable
+    double basis_ask{0.0};           // < 0: borrow base, lend quote is profitable
+    double round_trip_cost_bps{0.0}; // Bid-ask spread in bps
 
     // Arbitrage analysis
-    double arb_pnl_per_million; // P&L per $1M notional
-    bool is_exploitable;        // After transaction costs
-    string arb_direction;       // "borrow_base_lend_quote" or reverse
+    double arb_pnl_per_million{0.0}; // P&L per 1M quote notional over the tenor
+    bool is_exploitable{false};      // After transaction costs
+    string arb_direction;            // "borrow_quote_lend_base", its reverse, or "none"
+
+    // False when the inputs cannot define a basis (all measures are then 0.0)
+    bool is_valid{false};
 };
 
 struct G10BasisSnapshot {
@@ -442,8 +594,8 @@ struct G10BasisSnapshot {
     // Summary
     optional<string> richest_pair;  // Most positive basis
     optional<string> cheapest_pair; // Most negative basis
-    double avg_basis_bps;
-    double basis_dispersion; // Std dev of basis
+    double avg_basis_bps{0.0};
+    double basis_dispersion{0.0}; // Std dev of basis
 };
 
 // ============================================================================
@@ -452,12 +604,12 @@ struct G10BasisSnapshot {
 
 struct OptionQuote {
     string underlying;
-    double strike;
+    double strike{0.0};
     ql::Date expiry;
-    enum class Type { Call, Put } option_type;
-    double bid;
-    double ask;
-    double mid;
+    enum class Type { Call, Put } option_type{Type::Call};
+    double bid{0.0};
+    double ask{0.0};
+    double mid{0.0};
     optional<double> implied_vol;
     optional<double> delta;
     ql::Date as_of;
@@ -476,10 +628,10 @@ struct VolSurface {
 // ============================================================================
 
 struct DeliveryOptionValues {
-    double quality_option; // Switch/quality option value
-    double timing_option;  // Delivery timing option
-    double eom_option;     // End-of-month option
-    double total;          // Sum of all options
+    double quality_option{0.0}; // Switch/quality option value
+    double timing_option{0.0};  // Delivery timing option
+    double eom_option{0.0};     // End-of-month option
+    double total{0.0};          // Sum of all options
 };
 
 } // namespace finkit::types
