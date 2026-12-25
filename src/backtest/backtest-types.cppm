@@ -5,12 +5,16 @@
 
 module;
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <map>
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 export module finkit.backtest:types;
@@ -61,7 +65,8 @@ struct DelistingEvent {
     Timestamp timestamp;           // Engine time when the delisting was processed
     double liquidation_price{0.0}; // Last marked price used to flatten (0 if position was flat)
     double quantity_closed{0.0};   // Signed position quantity that was closed (0 if flat)
-    double realized_pnl{0.0};      // P&L realized by the forced liquidation vs avg_cost
+    double realized_pnl{0.0};      // P&L realized by the forced liquidation vs avg_cost, in the
+                                   // instrument's currency, gross of entry commissions
     int orders_cancelled{0};       // Open orders on the symbol cancelled at delisting
 };
 
@@ -128,7 +133,9 @@ struct BacktestResult {
     double max_drawdown_duration_days{0.0};
     double avg_drawdown_pct{0.0};
 
-    // Trade statistics
+    // Trade statistics. Counted per fill, in base currency. A closing fill's P&L is
+    // net of its own commission and of the entry commission on the quantity it
+    // closes; opening fills realize nothing and are neither winners nor losers.
     int total_trades{0};
     int winning_trades{0};
     int losing_trades{0};
@@ -150,7 +157,7 @@ struct BacktestResult {
     int out_of_order_bars_dropped{0};    // Bars rejected by the look-ahead guard
     int inactive_symbol_bars_dropped{0}; // Bars dropped outside a symbol's listing window
     vector<DelistingEvent> delisting_events;
-    double borrow_cost_paid{0.0}; // Total short-borrow fees debited (base of position ccy)
+    double borrow_cost_paid{0.0}; // Total short-borrow fees debited, in base currency
 
     // Final state
     double final_nav{0.0};
@@ -160,6 +167,10 @@ struct BacktestResult {
 // Portfolio Implementation
 // ============================================================================
 
+/// Cash and positions in multiple currencies.
+///
+/// Position market value is totalled per currency as marks and fills arrive, so
+/// nav() costs one FX conversion per currency however many positions are held.
 class Portfolio : public finkit::risk::IPortfolio {
 public:
     explicit Portfolio(Currency base_ccy = Currency::USD) : base_currency_(base_ccy) {}
@@ -176,6 +187,8 @@ public:
 
     [[nodiscard]] auto cash_by_currency() const -> const map<Currency, double>& { return cash_; }
 
+    [[nodiscard]] auto base_currency() const -> Currency override { return base_currency_; }
+
     // Position management
     [[nodiscard]] auto position(const string& symbol) const -> optional<Position> override {
         auto it = positions_.find(symbol);
@@ -186,15 +199,37 @@ public:
         return positions_;
     }
 
+    /// Non-owning lookup; nullptr if the symbol was never traded. Invalidated by
+    /// nothing short of destroying the portfolio (positions are never erased).
+    [[nodiscard]] auto find_position(const string& symbol) const -> const Position* {
+        auto it = positions_.find(symbol);
+        return it != positions_.end() ? &it->second : nullptr;
+    }
+
+    [[nodiscard]] auto last_price(const string& symbol) const -> double override {
+        auto it = last_prices_.find(symbol);
+        return it != last_prices_.end() ? it->second : 0.0;
+    }
+
+    /// Record an observed price. Prices of symbols not held are remembered too,
+    /// so that risk checks can value the first order in a symbol.
     void mark_to_market(const string& symbol, double price, Timestamp ts) {
+        if (std::isfinite(price)) {
+            last_prices_[symbol] = price;
+        }
         if (auto it = positions_.find(symbol); it != positions_.end()) {
-            it->second.market_price = price;
-            it->second.last_updated = ts;
+            Position& pos = it->second;
+            const double old_value = market_value(pos);
+            pos.market_price = price;
+            pos.last_updated = ts;
+            update_market_value(pos.currency, market_value(pos) - old_value);
         }
     }
 
     void apply_fill(const Fill& fill, Currency instrument_ccy = Currency::USD) {
         auto& pos = positions_[fill.symbol];
+        const double old_value = market_value(pos);
+        const Currency old_ccy = pos.currency;
         pos.symbol = fill.symbol;
         pos.currency = instrument_ccy;
 
@@ -239,9 +274,8 @@ public:
                 // realized P&L (nothing is closed by a short open)
                 double old_abs = -old_qty; // >= 0
                 pos.quantity = old_qty - fill.quantity;
-                pos.avg_cost =
-                    (old_abs * pos.avg_cost + fill.quantity * fill.price) /
-                    (old_abs + fill.quantity);
+                pos.avg_cost = (old_abs * pos.avg_cost + fill.quantity * fill.price) /
+                               (old_abs + fill.quantity);
             }
 
             cash_[instrument_ccy] += fill_value - fill.commission;
@@ -255,6 +289,14 @@ public:
 
         pos.market_price = fill.price;
         pos.last_updated = fill.fill_time;
+        pos.commissions_paid += fill.commission;
+
+        if (old_ccy == instrument_ccy) {
+            update_market_value(instrument_ccy, market_value(pos) - old_value);
+        } else {
+            update_market_value(old_ccy, -old_value);
+            update_market_value(instrument_ccy, market_value(pos));
+        }
     }
 
     // Aggregates
@@ -267,9 +309,10 @@ public:
         }
 
         // Sum position values in base currency
-        for (const auto& [symbol, pos] : positions_) {
-            double pos_value = pos.quantity * pos.market_price;
-            total += fx.convert(pos_value, pos.currency, base_currency_);
+        for (std::size_t i = 0; i < market_values_.size(); ++i) {
+            if (market_values_[i] != 0.0) {
+                total += fx.convert(market_values_[i], static_cast<Currency>(i), base_currency_);
+            }
         }
 
         return total;
@@ -310,9 +353,37 @@ public:
     }
 
 private:
+    /// Updates between exact re-summations of a currency's market value. Bounds
+    /// accumulated floating-point drift at negligible amortized cost.
+    static constexpr int RESUM_INTERVAL = 4096;
+
+    [[nodiscard]] static auto market_value(const Position& pos) -> double {
+        return pos.quantity * pos.market_price;
+    }
+
+    /// Apply a change that has already been made to a position in `ccy`.
+    void update_market_value(Currency ccy, double delta) {
+        const std::size_t i = finkit::risk::currency_index(ccy);
+        market_values_[i] += delta;
+        // A NaN/inf mark poisons the running total: deltas cannot remove it once
+        // the price recovers, so rebuild from the positions.
+        if (++updates_[i] >= RESUM_INTERVAL || !std::isfinite(market_values_[i])) {
+            updates_[i] = 0;
+            market_values_[i] = 0.0;
+            for (const auto& [symbol, pos] : positions_) {
+                if (pos.currency == ccy) {
+                    market_values_[i] += market_value(pos);
+                }
+            }
+        }
+    }
+
     Currency base_currency_;
     map<Currency, double> cash_;
     map<string, Position> positions_;
+    std::unordered_map<string, double> last_prices_; // Last finite mark per symbol
+    std::array<double, finkit::risk::CURRENCY_COUNT> market_values_{}; // By position currency
+    std::array<int, finkit::risk::CURRENCY_COUNT> updates_{};          // Since last re-sum
     double high_water_mark_{0.0};
 };
 

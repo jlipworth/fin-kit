@@ -6,14 +6,19 @@
 
 module;
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ql/quantlib.hpp>
-#include <set>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <uuid/uuid.h>
 #include <vector>
 
@@ -29,7 +34,6 @@ import finkit.stats;
 export namespace finkit::backtest {
 
 using std::make_unique;
-using std::set;
 using std::string;
 using std::unique_ptr;
 using std::vector;
@@ -48,6 +52,7 @@ using finkit::trading::BarEvent;
 using finkit::trading::Fill;
 using finkit::trading::Order;
 using finkit::trading::OrderId;
+using finkit::trading::Position;
 using finkit::trading::Timestamp;
 using finkit::types::Currency;
 
@@ -100,6 +105,11 @@ private:
 // Backtest Engine
 // ============================================================================
 
+/// Event loop: bars sharing a timestamp are processed as one batch. The whole
+/// batch is marked and matched against working orders before risk monitoring,
+/// drawdown tracking and strategy callbacks run, so none of them ever sees a
+/// half-updated book (e.g. one leg of a hedged pair repriced without the other).
+/// A symbol repeated at the same timestamp starts a new batch.
 class BacktestEngine {
 public:
     explicit BacktestEngine(BacktestConfig config)
@@ -111,14 +121,7 @@ public:
                                       .commission_per_share = config_.commission_per_share,
                                       .commission_pct = config_.commission_pct,
                                       .half_spread_bps = config_.half_spread_bps}) {
-        // Initialize portfolio with starting capital
-        if (config_.initial_cash.empty()) {
-            portfolio_.deposit(config_.initial_capital, config_.base_currency);
-        } else {
-            for (const auto& [ccy, amount] : config_.initial_cash) {
-                portfolio_.deposit(amount, ccy);
-            }
-        }
+        fund_portfolio();
     }
 
     // Setup
@@ -132,29 +135,13 @@ public:
 
     void set_risk_engine(unique_ptr<IRiskEngine> risk) { risk_engine_ = std::move(risk); }
 
-    // Run
+    /// Run the backtest. Every run starts from the configured initial capital with
+    /// an empty book; strategies are told to start over through on_start().
     auto run() -> BacktestResult {
-        result_ = BacktestResult{};
+        reset_run_state();
         result_.run_id = generate_run_id();
         result_.start_date = config_.start_date;
         result_.end_date = config_.end_date;
-
-        // Reset realism state so a re-run of the same engine starts clean.
-        last_bar_time_ = Timestamp::min();
-        delisted_.clear();
-        daily_returns_.clear();
-
-        // Reset metric-accumulation state.
-        gross_profit_ = 0.0;
-        gross_loss_ = 0.0;
-        sum_trade_pnl_ = 0.0;
-        holding_periods_days_.clear();
-        open_time_.clear();
-        dd_sum_ = 0.0;
-        dd_count_ = 0;
-        peak_time_ = Timestamp{};
-        have_peak_time_ = false;
-        underwater_ = false;
 
         if (!data_feed_) {
             return result_;
@@ -162,9 +149,15 @@ public:
 
         // Initialize strategy context
         auto submit_order_fn = [this](Order order) -> OrderId {
-            return submit_order(order);
+            // Only the risk engine may mark an order as a forced liquidation.
+            order.is_risk_liquidation = false;
+            return submit_order(std::move(order));
         };
         auto cancel_order_fn = [this](OrderId id) -> bool {
+            auto order = execution_engine_.get_order(id);
+            if (order && order->is_risk_liquidation) {
+                return false; // strategies cannot call off a forced liquidation
+            }
             return execution_engine_.cancel_order(id);
         };
         auto get_open_orders_fn = [this]() -> vector<Order> {
@@ -189,52 +182,48 @@ public:
         portfolio_.update_high_water_mark(initial_nav);
 
         // Daily-return sampling state: prev_nav is the NAV at the last sampled
-        // day boundary; day_has_bars marks that at least one bar was processed
-        // since, so the day contributes exactly one return sample.
+        // day boundary; day_has_bars marks that at least one batch was processed
+        // since, so the day contributes exactly one return sample. current_nav is
+        // the NAV after the latest batch.
         double prev_nav = initial_nav;
+        double current_nav = initial_nav;
         bool day_has_bars = false;
 
         // Main loop
         ql::Date prev_date = config_.start_date;
+        bool first_batch = true;
+        vector<BarEvent> batch;
+        vector<Fill> fills;
 
         data_feed_->reset();
-        while (data_feed_->has_more()) {
-            auto bar_opt = data_feed_->next();
-            if (!bar_opt)
-                break;
+        while (next_batch(batch)) {
+            const Timestamp now = last_bar_time_;
+            ctx.current_time = now;
 
-            const BarEvent& bar = *bar_opt;
-
-            // Look-ahead guard: reject bars whose timestamp is before the latest
-            // bar time already delivered. Dropped bars never reach the portfolio,
-            // execution engine, or strategies.
-            if (bar.timestamp < last_bar_time_) {
-                result_.out_of_order_bars_dropped++;
-                continue;
-            }
-            last_bar_time_ = bar.timestamp;
-
-            ctx.current_time = bar.timestamp;
-
-            ql::Date current_date = to_ql_date(bar.timestamp);
+            const ql::Date current_date = to_ql_date(now);
             ctx.current_date = current_date;
 
-            // Check for new trading day
-            if (current_date != prev_date) {
+            const bool new_day = current_date != prev_date;
+            if (new_day && day_has_bars) {
                 // Day boundary: the previous day's NAV is final, so record its
                 // return. Returns are sampled per CALENDAR DAY (not per bar):
                 // sampling every bar of a multi-symbol/intraday feed and then
                 // annualizing with sqrt(252) systematically distorted Sharpe.
-                // For single-symbol daily feeds this produces exactly the same
-                // series as the old per-bar sampling.
-                if (day_has_bars) {
-                    sample_daily_return(prev_nav);
-                    day_has_bars = false;
-                }
+                sample_daily_return(prev_nav, current_nav);
+                day_has_bars = false;
+            }
+            if (new_day || first_batch) {
+                // Before accrual, so overnight fees count toward the new day's loss.
+                risk_engine_->begin_trading_day(current_nav, now);
+                first_batch = false;
+            }
 
+            // Account events that can move NAV without any tradeable bar.
+            bool account_event = false;
+            if (new_day) {
                 // Accrue overnight borrow on short positions before marking the new
                 // day, so fees use each short's last-marked (previous-day) value.
-                accrue_borrow_costs(prev_date, current_date);
+                account_event |= accrue_borrow_costs(prev_date, current_date);
                 for (auto& strategy : strategies_) {
                     strategy->on_trading_day_start(current_date, ctx);
                 }
@@ -242,112 +231,59 @@ public:
             }
 
             // Process delistings whose delist time engine time has now passed.
-            process_delistings(bar.timestamp, ctx);
+            account_event |= process_delistings(now, ctx);
 
             // Universe filter: drop bars for symbols outside their listing window.
-            if (!symbol_active(bar.symbol, bar.timestamp)) {
-                result_.inactive_symbol_bars_dropped++;
+            if (!config_.listing_windows.empty()) {
+                result_.inactive_symbol_bars_dropped += static_cast<int>(std::erase_if(
+                    batch, [&](const BarEvent& bar) { return !symbol_active(bar.symbol, now); }));
+            }
+            if (batch.empty() && !account_event) {
                 continue;
             }
 
-            // Mark portfolio to market
-            portfolio_.mark_to_market(bar.symbol, bar.close, bar.timestamp);
+            // Mark the whole batch, then match it against working orders.
+            for (const auto& bar : batch) {
+                portfolio_.mark_to_market(bar.symbol, bar.close, bar.timestamp);
+            }
+            for (const auto& bar : batch) {
+                execution_engine_.on_bar(bar);
+            }
 
-            // Process execution engine
-            execution_engine_.on_bar(bar);
-
-            // Process fills
-            auto fills = execution_engine_.get_pending_fills();
+            // Book every fill before telling strategies about any of them.
+            fills = execution_engine_.get_pending_fills();
             for (const auto& fill : fills) {
-                // Capture pre-fill position state so per-fill realized P&L and the
-                // position-lifecycle (open/close) tracking use the entry cost, not the
-                // post-fill state (which apply_fill may have reset on a flat close).
-                auto pos_before = portfolio_.position(fill.symbol);
-                double qty_before = pos_before ? pos_before->quantity : 0.0;
-                double avg_before = pos_before ? pos_before->avg_cost : 0.0;
-                bool was_flat = std::abs(qty_before) < 1e-10;
-
-                portfolio_.apply_fill(fill, instrument_currency(fill.symbol));
-                result_.total_trades++;
-
-                double pnl = realized_pnl(fill, qty_before, avg_before);
-                record_trade_pnl(pnl);
-
-                auto pos_after = portfolio_.position(fill.symbol);
-                bool is_flat = !pos_after || pos_after->is_flat();
-                track_position_lifecycle(fill.symbol, was_flat, is_flat, fill.fill_time);
-
+                book_fill(fill);
+            }
+            for (const auto& fill : fills) {
                 for (auto& strategy : strategies_) {
                     strategy->on_fill(fill, ctx);
                 }
             }
 
-            // Active risk monitoring
-            auto risk_actions = risk_engine_->monitor(portfolio_, *fx_provider_, bar.timestamp);
-            // Each action event emitted by active monitoring is a limit breach the
-            // engine had to respond to (distinct from `orders_rejected`, which counts
-            // pre-trade rejections).
-            result_.risk_breaches += static_cast<int>(risk_actions.size());
-            for (const auto& action : risk_actions) {
+            // Nothing below changes cash or positions, so this NAV holds for the
+            // rest of the batch.
+            current_nav = portfolio_.nav(*fx_provider_);
+
+            finish_liquidation_if_flat();
+            monitor_risk(now, current_nav, ctx);
+
+            for (const auto& bar : batch) {
                 for (auto& strategy : strategies_) {
-                    strategy->on_risk_action(action, ctx);
-                }
-
-                if (action.action == finkit::risk::RiskActionEvent::Action::Liquidate) {
-                    result_.forced_liquidations++;
-                    for (const auto& order : action.generated_orders) {
-                        submit_order(order);
-                    }
+                    strategy->on_bar(bar, ctx);
                 }
             }
 
-            // Call strategy on_bar
-            for (auto& strategy : strategies_) {
-                strategy->on_bar(bar, ctx);
-            }
+            update_drawdown(current_nav, now);
 
-            // Update equity curve
-            double current_nav = portfolio_.nav(*fx_provider_);
-
-            // Drawdown-duration tracking (peak-to-recovery span, in days). Capture the
-            // high-water mark BEFORE it absorbs the current bar so we can detect whether
-            // this bar is at/above the prior peak (recovery / new high) or below it
-            // (underwater). The longest peak-to-recovery span is the max drawdown
-            // duration; an unrecovered drawdown contributes its peak-to-final span.
-            double prev_hwm = portfolio_.high_water_mark();
-            if (!have_peak_time_) {
-                peak_time_ = bar.timestamp;
-                have_peak_time_ = true;
-            }
-            if (current_nav >= prev_hwm) {
-                if (underwater_) {
-                    result_.max_drawdown_duration_days = std::max(
-                        result_.max_drawdown_duration_days, days_between(peak_time_, bar.timestamp));
-                    underwater_ = false;
-                }
-                peak_time_ = bar.timestamp; // at/above prior peak: advance the peak time
-            } else {
-                underwater_ = true;
-                result_.max_drawdown_duration_days = std::max(
-                    result_.max_drawdown_duration_days, days_between(peak_time_, bar.timestamp));
-            }
-
-            portfolio_.update_high_water_mark(current_nav);
-
-            double drawdown = portfolio_.drawdown(*fx_provider_);
-            result_.max_drawdown_pct = std::max(result_.max_drawdown_pct, drawdown);
-            // Time-averaged drawdown: mean of the per-bar drawdown series.
-            dd_sum_ += drawdown;
-            ++dd_count_;
-
-            // This bar belongs to the current (still-open) day; its return is
+            // This batch belongs to the current (still-open) day; its return is
             // sampled at the next day boundary (or the end-of-run flush).
             day_has_bars = true;
         }
 
         // Flush the final (never-closed) day's return.
         if (day_has_bars) {
-            sample_daily_return(prev_nav);
+            sample_daily_return(prev_nav, current_nav);
         }
 
         // Call strategy on_finish
@@ -357,7 +293,10 @@ public:
 
         // Calculate final statistics
         result_.final_nav = portfolio_.nav(*fx_provider_);
-        result_.total_return_pct = (result_.final_nav - initial_nav) / initial_nav;
+        // A return needs a positive base; with no starting capital it stays 0.
+        if (initial_nav > 1e-12) {
+            result_.total_return_pct = (result_.final_nav - initial_nav) / initial_nav;
+        }
 
         // ------------------------------------------------------------------
         // Trade statistics
@@ -365,10 +304,9 @@ public:
         if (result_.total_trades > 0) {
             result_.win_rate = static_cast<double>(result_.winning_trades) /
                                static_cast<double>(result_.total_trades);
-            // Mean per-fill realized P&L. Opening fills contribute 0, matching the
-            // realized-P&L convention used for the winner/loser classification.
-            result_.avg_trade_pnl =
-                sum_trade_pnl_ / static_cast<double>(result_.total_trades);
+            // Mean per-fill realized P&L, net of commissions. Opening fills
+            // contribute 0, matching the winner/loser classification.
+            result_.avg_trade_pnl = sum_trade_pnl_ / static_cast<double>(result_.total_trades);
         }
         if (result_.winning_trades > 0) {
             result_.avg_winner = gross_profit_ / static_cast<double>(result_.winning_trades);
@@ -394,7 +332,7 @@ public:
                 sum / static_cast<double>(holding_periods_days_.size());
         }
 
-        // Average drawdown: time-weighted mean of the per-bar drawdown series.
+        // Average drawdown: mean of the per-timestamp drawdown series.
         if (dd_count_ > 0) {
             result_.avg_drawdown_pct = dd_sum_ / static_cast<double>(dd_count_);
         }
@@ -418,8 +356,15 @@ public:
 
         if (daily_returns_.size() >= 2) {
             // CAGR: geometric compound annual growth rate (years = n / 252).
-            auto metrics = stats::calculate_return_metrics(returns_span);
-            result_.cagr = metrics.annualized_return;
+            if (std::any_of(daily_returns_.begin(), daily_returns_.end(),
+                            [](double r) { return r <= -1.0; })) {
+                // Capital was wiped out: the growth factor is <= 0 and its
+                // fractional power is NaN. Report a total loss instead.
+                result_.cagr = -1.0;
+                result_.calmar_ratio = -1.0 / std::max(result_.max_drawdown_pct, 1.0);
+            } else {
+                result_.cagr = stats::calculate_return_metrics(returns_span).annualized_return;
+            }
             // Annualized return (arithmetic): mean per-period return * periods/year.
             // Deliberately distinct from `cagr` (geometric) so the two fields carry
             // complementary information; stats owns the non-trivial statistics.
@@ -437,6 +382,186 @@ public:
     [[nodiscard]] auto get_portfolio() const -> const Portfolio& { return portfolio_; }
 
 private:
+    void fund_portfolio() {
+        if (config_.initial_cash.empty()) {
+            portfolio_.deposit(config_.initial_capital, config_.base_currency);
+        } else {
+            for (const auto& [ccy, amount] : config_.initial_cash) {
+                portfolio_.deposit(amount, ccy);
+            }
+        }
+    }
+
+    /// Return the engine to its just-constructed state (keeping configuration,
+    /// feed, strategies and providers) so that runs are independent.
+    void reset_run_state() {
+        result_ = BacktestResult{};
+        portfolio_ = Portfolio(config_.base_currency);
+        fund_portfolio();
+        execution_engine_.reset();
+        risk_engine_->reset();
+        liquidating_symbols_.clear();
+        liquidation_active_ = false;
+
+        last_bar_time_ = Timestamp::min();
+        pending_bar_.reset();
+        batch_of_symbol_.clear();
+        batch_id_ = 0;
+
+        // Delistings in the order they take effect; consumed by a cursor.
+        delistings_.clear();
+        next_delisting_ = 0;
+        for (const auto& [symbol, window] : config_.listing_windows) {
+            if (window.delisted_at) {
+                delistings_.emplace_back(*window.delisted_at, symbol);
+            }
+        }
+        std::sort(delistings_.begin(), delistings_.end());
+
+        daily_returns_.clear();
+        gross_profit_ = 0.0;
+        gross_loss_ = 0.0;
+        sum_trade_pnl_ = 0.0;
+        holding_periods_days_.clear();
+        open_time_.clear();
+        open_commission_.clear();
+        dd_sum_ = 0.0;
+        dd_count_ = 0;
+        peak_time_ = Timestamp{};
+        have_peak_time_ = false;
+        underwater_ = false;
+    }
+
+    /// Collect the next run of same-timestamp bars with distinct symbols. Returns
+    /// false at end of feed. last_bar_time_ is the batch timestamp afterwards.
+    [[nodiscard]] auto next_batch(vector<BarEvent>& batch) -> bool {
+        batch.clear();
+        ++batch_id_;
+        while (true) {
+            std::optional<BarEvent> bar = std::exchange(pending_bar_, std::nullopt);
+            if (!bar && data_feed_->has_more()) {
+                bar = data_feed_->next();
+            }
+            if (!bar) {
+                break;
+            }
+            // Look-ahead guard: reject bars whose timestamp is before the latest
+            // bar time already delivered. Dropped bars never reach the portfolio,
+            // execution engine, or strategies.
+            if (bar->timestamp < last_bar_time_) {
+                result_.out_of_order_bars_dropped++;
+                continue;
+            }
+            std::uint64_t& seen_in = batch_of_symbol_[bar->symbol];
+            if (!batch.empty() && (bar->timestamp != last_bar_time_ || seen_in == batch_id_)) {
+                pending_bar_ = std::move(bar); // first bar of the next batch
+                break;
+            }
+            seen_in = batch_id_;
+            last_bar_time_ = bar->timestamp;
+            batch.push_back(std::move(*bar));
+        }
+        return !batch.empty();
+    }
+
+    /// Apply one fill to the portfolio and to the trade statistics.
+    void book_fill(const Fill& fill) {
+        // Capture pre-fill position state: realized P&L and the open/close
+        // lifecycle depend on the entry, which apply_fill may reset.
+        const Position* pos = portfolio_.find_position(fill.symbol);
+        const double qty_before = pos != nullptr ? pos->quantity : 0.0;
+        const double avg_before = pos != nullptr ? pos->avg_cost : 0.0;
+
+        const Currency ccy = instrument_currency(fill.symbol);
+        portfolio_.apply_fill(fill, ccy);
+        result_.total_trades++;
+
+        const double pnl = net_realized_pnl(fill, qty_before, avg_before);
+        record_trade_pnl(fx_provider_->convert(pnl, ccy, config_.base_currency));
+
+        pos = portfolio_.find_position(fill.symbol);
+        track_position_lifecycle(fill.symbol, std::abs(qty_before) < 1e-10, pos->is_flat(),
+                                 fill.fill_time);
+    }
+
+    /// Run active risk monitoring and carry out the actions it requests.
+    void monitor_risk(Timestamp now, double nav, StrategyContext& ctx) {
+        const auto actions = risk_engine_->monitor_at_nav(portfolio_, *fx_provider_, now, nav);
+        // Each action event emitted by active monitoring is a limit breach the
+        // engine had to respond to (distinct from `orders_rejected`, which counts
+        // pre-trade rejections).
+        result_.risk_breaches += static_cast<int>(actions.size());
+        for (const auto& action : actions) {
+            for (auto& strategy : strategies_) {
+                strategy->on_risk_action(action, ctx);
+            }
+            if (action.action != finkit::risk::RiskActionEvent::Action::Liquidate) {
+                continue;
+            }
+
+            // Clear the way first: a resting order that fills alongside the
+            // liquidation order would flip or re-open the position.
+            for (const auto& symbol : action.affected_symbols) {
+                for (const auto& open : execution_engine_.get_open_orders(symbol)) {
+                    (void)execution_engine_.cancel_order(open.id);
+                }
+                liquidating_symbols_.push_back(symbol);
+            }
+            liquidation_active_ = true;
+            if (!action.generated_orders.empty()) {
+                result_.forced_liquidations++;
+            }
+            for (const auto& order : action.generated_orders) {
+                submit_order(order);
+            }
+        }
+    }
+
+    /// Release the risk engine's locks once everything it was liquidating is flat.
+    void finish_liquidation_if_flat() {
+        if (!liquidation_active_) {
+            return;
+        }
+        for (const auto& symbol : liquidating_symbols_) {
+            const Position* pos = portfolio_.find_position(symbol);
+            if (pos != nullptr && !pos->is_flat()) {
+                return;
+            }
+        }
+        liquidating_symbols_.clear();
+        liquidation_active_ = false;
+        risk_engine_->reset_liquidation();
+    }
+
+    /// Fold the NAV after a batch into the high-water mark and drawdown statistics.
+    void update_drawdown(double nav, Timestamp now) {
+        // Drawdown-duration tracking (peak-to-recovery span, in days). Compared
+        // against the high-water mark BEFORE it absorbs this NAV, to detect whether
+        // we are at/above the prior peak (recovery / new high) or below it
+        // (underwater). The longest peak-to-recovery span is the max drawdown
+        // duration; an unrecovered drawdown contributes its peak-to-final span.
+        if (!have_peak_time_) {
+            peak_time_ = now;
+            have_peak_time_ = true;
+        }
+        const bool below_peak = nav < portfolio_.high_water_mark();
+        if (below_peak || underwater_) {
+            result_.max_drawdown_duration_days =
+                std::max(result_.max_drawdown_duration_days, days_between(peak_time_, now));
+        }
+        underwater_ = below_peak;
+        if (!below_peak) {
+            peak_time_ = now; // at/above prior peak: advance the peak time
+        }
+
+        portfolio_.update_high_water_mark(nav);
+        const double hwm = portfolio_.high_water_mark();
+        const double drawdown = hwm > 0.0 ? (hwm - nav) / hwm : 0.0;
+        result_.max_drawdown_pct = std::max(result_.max_drawdown_pct, drawdown);
+        dd_sum_ += drawdown;
+        ++dd_count_;
+    }
+
     auto submit_order(Order order) -> OrderId {
         // Universe gate: reject orders for symbols outside their listing window.
         if (!symbol_active(order.symbol, last_bar_time_)) {
@@ -447,11 +572,12 @@ private:
         }
 
         // Hard-to-borrow gate: reject sells that would create or increase a short.
-        if (order.side == finkit::trading::OrderSide::Sell) {
+        // A forced liquidation only ever closes a long, so it needs no borrow.
+        if (order.side == finkit::trading::OrderSide::Sell && !order.is_risk_liquidation) {
             auto it = config_.borrow.find(order.symbol);
             if (it != config_.borrow.end() && it->second.hard_to_borrow) {
-                auto pos = portfolio_.position(order.symbol);
-                double current_qty = pos ? pos->quantity : 0.0;
+                const Position* pos = portfolio_.find_position(order.symbol);
+                double current_qty = pos != nullptr ? pos->quantity : 0.0;
                 // Account for outstanding working sells: without this, several
                 // sells submitted before any fills would each pass individually
                 // and together push the position short.
@@ -492,11 +618,10 @@ private:
     /// boundary. Guards against a zero/negative base (e.g. initial_capital = 0):
     /// a return is only well-defined for a positive base, otherwise 0 is recorded
     /// instead of letting inf/NaN poison the Sharpe/Sortino inputs.
-    void sample_daily_return(double& prev_nav) {
-        double current_nav = portfolio_.nav(*fx_provider_);
-        double ret = (prev_nav > 1e-12 || prev_nav < -1e-12)
-                         ? (current_nav - prev_nav) / prev_nav
-                         : 0.0;
+    void sample_daily_return(double& prev_nav, double current_nav) {
+        // A negative base would flip the sign of the return (a recovery from -100
+        // to -50 is not a loss of 50%).
+        double ret = prev_nav > 1e-12 ? (current_nav - prev_nav) / prev_nav : 0.0;
         daily_returns_.push_back(ret);
         prev_nav = current_nav;
     }
@@ -513,28 +638,35 @@ private:
         return config_.base_currency;
     }
 
-    /// Per-fill realized P&L against the pre-fill position, matching the realized-P&L
-    /// bookkeeping in Portfolio::apply_fill: a sell realizes on the portion of a prior
-    /// long it closes; a buy realizes on the portion of a prior short it covers; fills
-    /// that only open/increase an exposure realize nothing.
-    [[nodiscard]] static auto realized_pnl(const Fill& fill, double qty_before,
-                                           double avg_before) -> double {
-        if (fill.side == finkit::trading::OrderSide::Sell) {
-            if (qty_before > 1e-10) { // closing (part of) a long
-                double closed = std::min(fill.quantity, qty_before);
-                return (fill.price - avg_before) * closed;
-            }
-            return 0.0; // opening/increasing a short
+    /// Realized P&L of one fill in the instrument's currency, net of commissions.
+    /// Only the part of a fill that closes a prior position realizes anything: a
+    /// sell against a long, a buy against a short. It is charged its share of this
+    /// fill's commission plus the entry commission on the quantity it closes; the
+    /// opening part's commission is carried in open_commission_ until then.
+    /// (Position::realized_pnl keeps the gross figure.)
+    [[nodiscard]] auto net_realized_pnl(const Fill& fill, double qty_before,
+                                        double avg_before) -> double {
+        const bool is_sell = fill.side == finkit::trading::OrderSide::Sell;
+        const bool closes = is_sell ? qty_before > 1e-10 : qty_before < -1e-10;
+        const double held = std::abs(qty_before);
+        const double closed = closes ? std::min(fill.quantity, held) : 0.0;
+
+        double& carried = open_commission_[fill.symbol];
+        const double entry_commission = closes ? carried * (closed / held) : 0.0;
+        const double exit_commission =
+            fill.quantity > 0.0 ? fill.commission * (closed / fill.quantity) : 0.0;
+        carried += (fill.commission - exit_commission) - entry_commission;
+
+        if (!closes) {
+            return 0.0;
         }
-        if (qty_before < -1e-10) { // buy covering (part of) a short
-            double covered = std::min(fill.quantity, -qty_before);
-            return (avg_before - fill.price) * covered;
-        }
-        return 0.0; // opening/increasing a long
+        const double price_gain = is_sell ? fill.price - avg_before : avg_before - fill.price;
+        return price_gain * closed - exit_commission - entry_commission;
     }
 
     /// Fold one fill's realized P&L into the trade-statistics accumulators and the
     /// winner/loser classification. Called for every fill (ordinary and forced).
+    /// `pnl` is net of commissions, in base currency.
     void record_trade_pnl(double pnl) {
         sum_trade_pnl_ += pnl;
         if (pnl > 0) {
@@ -585,13 +717,12 @@ private:
         return true;
     }
 
-    /// Force-liquidate and record any symbols whose delist time engine time has passed.
-    /// Runs on every surviving bar; one event per symbol per run (guarded by delisted_).
-    void process_delistings(Timestamp now, StrategyContext& ctx) {
-        for (const auto& [symbol, window] : config_.listing_windows) {
-            if (!window.delisted_at || now < *window.delisted_at || delisted_.contains(symbol))
-                continue;
-            delisted_.insert(symbol);
+    /// Force-liquidate and record any symbols whose delist time engine time has passed,
+    /// once per symbol per run. Returns whether any position was closed.
+    [[nodiscard]] auto process_delistings(Timestamp now, StrategyContext& ctx) -> bool {
+        bool closed_any = false;
+        while (next_delisting_ < delistings_.size() && delistings_[next_delisting_].first <= now) {
+            const string& symbol = delistings_[next_delisting_++].second;
 
             DelistingEvent ev{.symbol = symbol, .timestamp = now};
 
@@ -604,15 +735,13 @@ private:
             // 2. Force-liquidate any open position at its last marked price via a
             //    synthetic fill (order_id 0, zero commission/slippage/spread — no more
             //    bars exist to fill against, so delisting settlements bypass execution).
-            auto pos = portfolio_.position(symbol);
-            if (pos && !pos->is_flat()) {
+            const Position* pos = portfolio_.find_position(symbol);
+            if (pos != nullptr && !pos->is_flat()) {
                 double qty = std::abs(pos->quantity);
                 double price = pos->market_price;
                 ev.liquidation_price = price;
                 ev.quantity_closed = pos->quantity; // signed
-                ev.realized_pnl = (pos->quantity > 0)
-                                      ? (price - pos->avg_cost) * qty  // long: sell at price
-                                      : (pos->avg_cost - price) * qty; // short: buy to cover
+                ev.realized_pnl = pos->quantity * (price - pos->avg_cost);
 
                 Fill fill{.order_id = OrderId{0},
                           .fill_id = 0,
@@ -625,15 +754,9 @@ private:
                           .fill_time = now,
                           .is_partial = false,
                           .cumulative_filled = qty};
-                portfolio_.apply_fill(fill, instrument_currency(symbol));
-
-                result_.total_trades++;
+                book_fill(fill);
                 result_.forced_liquidations++;
-                // The forced liquidation closes the position: route its realized P&L
-                // through the same trade-statistics accumulators as ordinary fills, and
-                // close out the position's holding period (the buy-in flattens it).
-                record_trade_pnl(ev.realized_pnl);
-                track_position_lifecycle(symbol, /*was_flat=*/false, /*is_flat=*/true, now);
+                closed_any = true;
 
                 for (auto& strategy : strategies_) {
                     strategy->on_fill(fill, ctx);
@@ -642,6 +765,7 @@ private:
 
             result_.delisting_events.push_back(ev); // recorded even when flat
         }
+        return closed_any;
     }
 
     /// Accrue overnight short-borrow fees over the calendar-day gap between two
@@ -649,9 +773,12 @@ private:
     /// No accrual after the final bar (fees charged only on observed day transitions).
     /// A symbol's accrual window is capped at its delisted_at date: the position is
     /// bought in at the delist boundary, so no borrow is owed past it.
-    void accrue_borrow_costs(const ql::Date& prev_date, const ql::Date& current_date) {
-        if (current_date <= prev_date)
-            return;
+    /// Fees are debited in the position's currency. Returns whether any were charged.
+    [[nodiscard]] auto accrue_borrow_costs(const ql::Date& prev_date,
+                                           const ql::Date& current_date) -> bool {
+        if (config_.borrow.empty() || current_date <= prev_date)
+            return false;
+        bool charged = false;
         for (const auto& [symbol, pos] : portfolio_.positions()) {
             if (pos.quantity >= -1e-10)
                 continue; // longs/flat: no borrow fee
@@ -671,18 +798,23 @@ private:
             double short_mv = std::abs(pos.quantity) * pos.market_price;
             double cost = short_mv * it->second.borrow_rate_bps / 10000.0 * days / 360.0;
             portfolio_.withdraw(cost, pos.currency);
-            result_.borrow_cost_paid += cost;
+            result_.borrow_cost_paid +=
+                fx_provider_->convert(cost, pos.currency, config_.base_currency);
+            charged = true;
         }
+        return charged;
     }
 
-    /// Convert an engine timestamp to a QuantLib date (via localtime, matching the
-    /// main-loop date derivation).
-    [[nodiscard]] static auto to_ql_date(Timestamp ts) -> ql::Date {
-        auto time_t = std::chrono::system_clock::to_time_t(
-            std::chrono::time_point_cast<std::chrono::system_clock::duration>(ts));
-        std::tm* tm = std::localtime(&time_t);
-        return ql::Date(tm->tm_mday, static_cast<ql::Month>(tm->tm_mon + 1),
-                        tm->tm_year + 1900);
+    /// UTC calendar date of an engine timestamp. Consecutive bars mostly share a
+    /// day, so the last conversion is cached.
+    [[nodiscard]] auto to_ql_date(Timestamp ts) -> ql::Date {
+        constexpr int UNIX_EPOCH_SERIAL = 25569; // ql::Date serial of 1970-01-01
+        const int day = finkit::trading::utc_day_number(ts);
+        if (cached_day_ != day) {
+            cached_date_ = ql::Date(static_cast<ql::Date::serial_type>(day + UNIX_EPOCH_SERIAL));
+            cached_day_ = day;
+        }
+        return cached_date_;
     }
 
     [[nodiscard]] static auto generate_run_id() -> string {
@@ -704,21 +836,36 @@ private:
     vector<double> daily_returns_;
 
     // Trade-statistics accumulators (reset each run()).
-    double gross_profit_{0.0};                    // Sum of positive per-fill realized P&L
-    double gross_loss_{0.0};                       // Sum of |negative| per-fill realized P&L
-    double sum_trade_pnl_{0.0};                    // Sum of all per-fill realized P&L
-    vector<double> holding_periods_days_;          // One entry per completed round trip
-    std::map<string, Timestamp> open_time_;        // Symbol -> entry time of the open position
+    double gross_profit_{0.0};                 // Sum of positive per-fill realized P&L
+    double gross_loss_{0.0};                   // Sum of |negative| per-fill realized P&L
+    double sum_trade_pnl_{0.0};                // Sum of all per-fill realized P&L
+    vector<double> holding_periods_days_;      // One entry per completed round trip
+    std::map<string, Timestamp> open_time_;    // Symbol -> entry time of the open position
+    std::map<string, double> open_commission_; // Symbol -> entry commission not yet realized
 
     // Drawdown-series accumulators (reset each run()).
-    double dd_sum_{0.0};       // Sum of per-bar drawdowns (for the time-averaged drawdown)
-    int dd_count_{0};          // Number of per-bar drawdown samples
-    Timestamp peak_time_{};    // Timestamp of the current high-water-mark peak
+    double dd_sum_{0.0};    // Sum of per-batch drawdowns (for the average drawdown)
+    int dd_count_{0};       // Number of per-batch drawdown samples
+    Timestamp peak_time_{}; // Timestamp of the current high-water-mark peak
     bool have_peak_time_{false};
-    bool underwater_{false};   // Whether NAV is currently below the prior peak
+    bool underwater_{false}; // Whether NAV is currently below the prior peak
 
+    // Batching state.
     Timestamp last_bar_time_{Timestamp::min()}; // Look-ahead guard: max bar time delivered so far
-    set<string> delisted_;                      // Symbols whose delisting has been processed
+    std::optional<BarEvent> pending_bar_;       // Read from the feed but not yet delivered
+    std::unordered_map<string, std::uint64_t> batch_of_symbol_; // Latest batch holding a symbol
+    std::uint64_t batch_id_{0};
+
+    vector<std::pair<Timestamp, string>> delistings_; // Sorted by (delisted_at, symbol)
+    std::size_t next_delisting_{0};
+
+    // Forced liquidation in progress.
+    vector<string> liquidating_symbols_;
+    bool liquidation_active_{false};
+
+    // to_ql_date cache.
+    std::optional<int> cached_day_;
+    ql::Date cached_date_;
 };
 
 } // namespace finkit::backtest

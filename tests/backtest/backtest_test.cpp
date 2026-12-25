@@ -1,7 +1,15 @@
+#include "../test_helpers.hpp"
+
 #include <chrono>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
+#include <memory>
 #include <ql/quantlib.hpp>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 import finkit.backtest;
 import finkit.trading;
@@ -15,28 +23,21 @@ using namespace finkit::trading;
 using namespace finkit::risk;
 using namespace finkit::types;
 
-namespace ql = QuantLib;
+using finkit::test::make_timestamp;
 
-// Helper to create a timestamp from year/month/day
-auto make_timestamp(int year, int month, int day) -> Timestamp {
-    std::tm tm{};
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    auto tp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
-    return std::chrono::time_point_cast<std::chrono::nanoseconds>(tp);
-}
+namespace ql = QuantLib;
 
 // Helper to create bar events for testing
 auto make_bar(const std::string& symbol, int year, int month, int day, double open, double high,
               double low, double close, double volume = 1000.0) -> BarEvent {
-    return BarEvent{.symbol = symbol,
-                    .timestamp = make_timestamp(year, month, day),
-                    .open = open,
-                    .high = high,
-                    .low = low,
-                    .close = close,
-                    .volume = volume};
+    return BarEvent{
+        .symbol = symbol,
+        .timestamp = make_timestamp(year, static_cast<unsigned>(month), static_cast<unsigned>(day)),
+        .open = open,
+        .high = high,
+        .low = low,
+        .close = close,
+        .volume = volume};
 }
 
 // ============================================================================
@@ -232,12 +233,14 @@ TEST(BacktestTest, BacktestEngineBuyAndHold) {
     // Should have 1 trade (the initial buy)
     EXPECT_EQ(result.total_trades, 1);
 
-    // Check final NAV - bought ~211 shares at 474, final price 479
-    // Initial: 100000, Shares: floor(100000/474) = 210
-    // Final NAV: 210 * 479 + (100000 - 210*474) = 100590
-    // Actually this is approximate due to how position sizing works
-    EXPECT_GT(result.final_nav, 100000.0); // Should have positive return
-    EXPECT_GT(result.total_return_pct, 0.0);
+    // Sized on the day-1 close: floor(100000 / 474) = 210 shares. Filled at the
+    // day-2 close 477 and marked at 479: NAV = 100000 + 210 * (479 - 477).
+    auto pos = engine.get_portfolio().position("SPY");
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_DOUBLE_EQ(pos->quantity, 210.0);
+    EXPECT_DOUBLE_EQ(pos->avg_cost, 477.0);
+    EXPECT_DOUBLE_EQ(result.final_nav, 100420.0);
+    EXPECT_DOUBLE_EQ(result.total_return_pct, 0.0042);
 }
 
 // ============================================================================
@@ -351,6 +354,170 @@ TEST(BacktestTest, PreciseDrawdownCalculation) {
     portfolio.deposit(10.0, Currency::USD);
     // Drawdown = (120 - 100) / 120 = 0.1667
     EXPECT_NEAR(portfolio.drawdown(fx), 1.0 / 6.0, 0.0001);
+}
+
+// ============================================================================
+// Portfolio: price memory, commissions, incremental NAV
+// ============================================================================
+
+TEST(BacktestTest, PortfolioRemembersPricesOfSymbolsNotHeld) {
+    Portfolio portfolio(Currency::EUR);
+    EXPECT_EQ(portfolio.base_currency(), Currency::EUR);
+    EXPECT_DOUBLE_EQ(portfolio.last_price("NEW"), 0.0);
+    portfolio.mark_to_market("NEW", 42.0, make_timestamp(2024, 1, 2));
+    EXPECT_DOUBLE_EQ(portfolio.last_price("NEW"), 42.0);
+    portfolio.mark_to_market("NEW", std::nan(""), make_timestamp(2024, 1, 3));
+    EXPECT_DOUBLE_EQ(portfolio.last_price("NEW"), 42.0);
+    EXPECT_FALSE(portfolio.position("NEW").has_value());
+}
+
+TEST(BacktestTest, PositionNetRealizedPnlDeductsCommissions) {
+    Portfolio portfolio(Currency::USD);
+    Fill fill{.order_id = OrderId{1},
+              .symbol = "AAPL",
+              .side = OrderSide::Buy,
+              .quantity = 10.0,
+              .price = 100.0,
+              .commission = 3.0};
+    portfolio.apply_fill(fill);
+    fill.side = OrderSide::Sell;
+    fill.price = 110.0;
+    portfolio.apply_fill(fill);
+    auto pos = portfolio.position("AAPL");
+    ASSERT_TRUE(pos.has_value());
+    EXPECT_DOUBLE_EQ(pos->realized_pnl, 100.0); // gross
+    EXPECT_DOUBLE_EQ(pos->net_realized_pnl(), 94.0);
+}
+
+// nav() uses running per-currency totals; it must track a from-scratch valuation
+// through marks, fills, currency changes, FX moves and re-summation intervals.
+TEST(BacktestTest, PortfolioNavMatchesFullRevaluation) {
+    std::mt19937 gen(20240102);
+    std::uniform_int_distribution<int> symbol_d(0, 19);
+    std::uniform_real_distribution<double> price_d(1.0, 500.0);
+    std::uniform_real_distribution<double> qty_d(1.0, 1000.0);
+    const std::vector<Currency> currencies = {Currency::USD, Currency::EUR, Currency::JPY};
+
+    Portfolio portfolio(Currency::USD);
+    portfolio.deposit(1e6);
+    StaticFXProvider fx;
+    fx.set_rate(Currency::EUR, Currency::USD, 1.1);
+    fx.set_rate(Currency::JPY, Currency::USD, 0.007);
+    const auto ts = make_timestamp(2024, 1, 2);
+
+    for (int i = 0; i < 20000; ++i) {
+        const int s = symbol_d(gen);
+        const std::string symbol = "S" + std::to_string(s);
+        if (i % 5 == 0) {
+            // Late in the run one symbol's currency assignment changes.
+            const auto ccy = currencies[static_cast<size_t>(i > 15000 && s == 0 ? 1 : s % 3)];
+            portfolio.apply_fill(Fill{.symbol = symbol,
+                                      .side = i % 2 == 0 ? OrderSide::Buy : OrderSide::Sell,
+                                      .quantity = qty_d(gen),
+                                      .price = price_d(gen),
+                                      .fill_time = ts},
+                                 ccy);
+        } else {
+            portfolio.mark_to_market(symbol, price_d(gen), ts);
+        }
+        if (i == 10000) {
+            fx.set_rate(Currency::EUR, Currency::USD, 1.3);
+        }
+        double expected = 0.0;
+        for (const auto& [ccy, amount] : portfolio.cash_by_currency()) {
+            expected += fx.convert(amount, ccy, Currency::USD);
+        }
+        for (const auto& [sym, p] : portfolio.positions()) {
+            expected += fx.convert(p.quantity * p.market_price, p.currency, Currency::USD);
+        }
+        ASSERT_NEAR(portfolio.nav(fx), expected, 1e-5) << "step " << i;
+    }
+}
+
+TEST(BacktestTest, PortfolioNavRecoversAfterNanMark) {
+    Portfolio portfolio(Currency::USD);
+    portfolio.deposit(1000.0);
+    StaticFXProvider fx;
+    const auto ts = make_timestamp(2024, 1, 2);
+    portfolio.apply_fill(
+        Fill{.symbol = "AAA", .side = OrderSide::Buy, .quantity = 10.0, .price = 50.0});
+    portfolio.mark_to_market("AAA", std::numeric_limits<double>::quiet_NaN(), ts);
+    EXPECT_TRUE(std::isnan(portfolio.nav(fx)));
+    portfolio.mark_to_market("AAA", 60.0, ts);
+    EXPECT_DOUBLE_EQ(portfolio.nav(fx), 1100.0);
+}
+
+// ============================================================================
+// MACrossoverStrategy: rolling sums against a from-scratch reference
+// ============================================================================
+
+TEST(BacktestTest, MACrossoverRejectsInvalidPeriods) {
+    EXPECT_THROW(MACrossoverStrategy("SPY", 0, 10), std::invalid_argument);
+    EXPECT_THROW(MACrossoverStrategy("SPY", 11, 10), std::invalid_argument);
+    EXPECT_NO_THROW(MACrossoverStrategy("SPY", 10, 10));
+}
+
+TEST(BacktestTest, MACrossoverMatchesNaiveMovingAverages) {
+    for (auto [fast, slow] : {std::pair{1, 2}, std::pair{3, 7}, std::pair{10, 50}}) {
+        std::mt19937 gen(static_cast<unsigned>(slow));
+        std::normal_distribution<double> step(0.0, 1.0);
+        Portfolio portfolio(Currency::USD);
+        portfolio.deposit(1e6);
+        StaticFXProvider fx;
+        std::vector<Order> orders;
+        StrategyContext ctx{.portfolio = portfolio,
+                            .fx = fx,
+                            .current_time = {},
+                            .current_date = {},
+                            .submit_order =
+                                [&](Order o) {
+                                    orders.push_back(o);
+                                    portfolio.apply_fill(Fill{.symbol = o.symbol,
+                                                              .side = o.side,
+                                                              .quantity = o.quantity,
+                                                              .price = 100.0});
+                                    return OrderId{1};
+                                },
+                            .cancel_order = {},
+                            .get_open_orders = {}};
+        MACrossoverStrategy strategy("SPY", fast, slow);
+
+        // Two passes: on_start() must clear all state from the first.
+        for (int pass = 0; pass < 2; ++pass) {
+            strategy.on_start(ctx);
+            std::vector<double> prices;
+            bool expect_long = false;
+            double price = 100.0;
+            auto mean_of_last = [&](int n) {
+                double sum = 0.0;
+                for (size_t i = prices.size() - static_cast<size_t>(n); i < prices.size(); ++i) {
+                    sum += prices[i];
+                }
+                return sum / n;
+            };
+            for (int i = 0; i < 1000; ++i) {
+                price = std::max(10.0, price + step(gen));
+                prices.push_back(price);
+                orders.clear();
+                strategy.on_bar(BarEvent{.symbol = "SPY", .timestamp = {}, .close = price}, ctx);
+
+                bool crossed = false;
+                if (static_cast<int>(prices.size()) >= slow) {
+                    const double f = mean_of_last(fast);
+                    const double s = mean_of_last(slow);
+                    crossed = expect_long ? f < s : f > s;
+                    expect_long = crossed ? !expect_long : expect_long;
+                }
+                ASSERT_EQ(!orders.empty(), crossed)
+                    << fast << "/" << slow << " pass " << pass << " bar " << i;
+            }
+            // Leave the book flat for the next pass.
+            if (const double held = portfolio.position("SPY")->quantity; held > 0.0) {
+                portfolio.apply_fill(Fill{
+                    .symbol = "SPY", .side = OrderSide::Sell, .quantity = held, .price = 100.0});
+            }
+        }
+    }
 }
 
 } // namespace

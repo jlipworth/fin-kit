@@ -1,6 +1,8 @@
-#include <gtest/gtest.h>
+#include "../test_helpers.hpp"
+
 #include <chrono>
 #include <functional>
+#include <gtest/gtest.h>
 #include <map>
 #include <memory>
 #include <ql/quantlib.hpp>
@@ -9,6 +11,7 @@
 #include <vector>
 
 import finkit.backtest;
+import finkit.risk;
 import finkit.trading;
 import finkit.types;
 
@@ -16,28 +19,21 @@ namespace {
 
 using namespace finkit::backtest;
 using namespace finkit::trading;
+using finkit::test::make_timestamp;
 using finkit::types::Currency;
-namespace ql = QuantLib;
 
-// Same construction as backtest_test.cpp so day-boundary tests are timezone-stable.
-auto make_timestamp(int year, int month, int day) -> Timestamp {
-    std::tm tm{};
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    auto tp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
-    return std::chrono::time_point_cast<std::chrono::nanoseconds>(tp);
-}
+namespace ql = QuantLib;
 
 auto make_bar(const std::string& symbol, int year, int month, int day, double open, double high,
               double low, double close, double volume = 1000.0) -> BarEvent {
-    return BarEvent{.symbol = symbol,
-                    .timestamp = make_timestamp(year, month, day),
-                    .open = open,
-                    .high = high,
-                    .low = low,
-                    .close = close,
-                    .volume = volume};
+    return BarEvent{
+        .symbol = symbol,
+        .timestamp = make_timestamp(year, static_cast<unsigned>(month), static_cast<unsigned>(day)),
+        .open = open,
+        .high = high,
+        .low = low,
+        .close = close,
+        .volume = volume};
 }
 
 /// Strategy that records every bar it sees and runs a scripted action keyed by
@@ -352,8 +348,8 @@ TEST(RealismTest, DelistingForceLiquidatesShortAtLastPrice) {
 
     auto feed = std::make_unique<InMemoryDataFeed>();
     feed->add_bar(make_bar("AAA", 2024, 1, 6, 50, 50, 50, 50));
-    feed->add_bar(make_bar("AAA", 2024, 1, 7, 50, 50, 50, 50)); // short fills here @50
-    feed->add_bar(make_bar("AAA", 2024, 1, 8, 45, 45, 45, 45)); // marked 45
+    feed->add_bar(make_bar("AAA", 2024, 1, 7, 50, 50, 50, 50));  // short fills here @50
+    feed->add_bar(make_bar("AAA", 2024, 1, 8, 45, 45, 45, 45));  // marked 45
     feed->add_bar(make_bar("BBB", 2024, 1, 12, 10, 10, 10, 10)); // triggers delist
 
     BacktestEngine engine(config);
@@ -516,6 +512,91 @@ TEST(RealismTest, DefaultsPreserveLegacyBehavior) {
     EXPECT_DOUBLE_EQ(result.borrow_cost_paid, 0.0);
     EXPECT_DOUBLE_EQ(engine.get_portfolio().cash(Currency::USD), 95000.0);
     EXPECT_DOUBLE_EQ(result.final_nav, 100000.0);
+}
+
+// ============================================================================
+// Borrow fees in a non-base currency
+// ============================================================================
+
+TEST(RealismTest, BorrowCostReportedInBaseCurrency) {
+    auto config = base_config();
+    config.borrow["EFOO"].borrow_rate_bps = 100.0;
+    config.risk.instrument_info["EFOO"].currency = Currency::EUR;
+    BacktestEngine engine(config);
+    auto fx = std::make_unique<finkit::risk::StaticFXProvider>();
+    fx->set_rate(Currency::EUR, Currency::USD, 1.25);
+    engine.set_fx_provider(std::move(fx));
+
+    std::map<int, ScriptedStrategy::Action> actions;
+    actions[0] = [](const BarEvent&, StrategyContext& ctx) {
+        ctx.submit_order(make_market_order("EFOO", OrderSide::Sell, 100.0));
+    };
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    feed->add_bar(make_bar("EFOO", 2024, 1, 5, 50, 50, 50, 50));
+    feed->add_bar(make_bar("EFOO", 2024, 1, 6, 50, 50, 50, 50)); // short 5000 EUR
+    feed->add_bar(make_bar("EFOO", 2024, 1, 8, 50, 50, 50, 50)); // 2 days' borrow
+    engine.set_data_feed(std::move(feed));
+    engine.add_strategy(std::make_unique<ScriptedStrategy>(std::move(actions)));
+    auto result = engine.run();
+
+    const double cost_eur = 5000.0 * 0.01 * 2.0 / 360.0;
+    EXPECT_NEAR(engine.get_portfolio().cash(Currency::EUR), 5000.0 - cost_eur, 1e-9);
+    EXPECT_NEAR(result.borrow_cost_paid, 1.25 * cost_eur, 1e-9);
+    EXPECT_NEAR(result.final_nav, 100000.0 - result.borrow_cost_paid, 1e-9);
+}
+
+// ============================================================================
+// NAV changes on a day whose only bars are for inactive symbols
+// ============================================================================
+
+TEST(RealismTest, BorrowOnInactiveOnlyDayReachesDrawdownAndReturns) {
+    auto config = base_config();
+    config.borrow["AAA"].borrow_rate_bps = 1000.0;
+    config.listing_windows["IPO"].listed_from = make_timestamp(2025, 1, 1);
+
+    std::map<int, ScriptedStrategy::Action> actions;
+    actions[0] = [](const BarEvent&, StrategyContext& ctx) {
+        ctx.submit_order(make_market_order("AAA", OrderSide::Sell, 100.0));
+    };
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    feed->add_bar(make_bar("AAA", 2024, 1, 5, 50, 50, 50, 50));
+    feed->add_bar(make_bar("AAA", 2024, 1, 6, 50, 50, 50, 50));
+    feed->add_bar(make_bar("IPO", 2024, 1, 16, 9, 9, 9, 9)); // dropped, but 10 days accrue
+    BacktestEngine engine(config);
+    engine.set_data_feed(std::move(feed));
+    engine.add_strategy(std::make_unique<ScriptedStrategy>(std::move(actions)));
+    auto result = engine.run();
+
+    const double cost = 5000.0 * 0.10 * 10.0 / 360.0;
+    EXPECT_EQ(result.inactive_symbol_bars_dropped, 1);
+    EXPECT_NEAR(result.borrow_cost_paid, cost, 1e-9);
+    EXPECT_NEAR(result.max_drawdown_pct, cost / 100000.0, 1e-12);
+    // Returns [0, 0, -cost/NAV]: the day is sampled.
+    EXPECT_NEAR(result.annualized_return_pct, -cost / 100000.0 / 3.0 * 252.0, 1e-9);
+}
+
+// ============================================================================
+// Delistings are processed in effective-date order, once each
+// ============================================================================
+
+TEST(RealismTest, DelistingsProcessedInDateOrder) {
+    auto config = base_config();
+    config.listing_windows["AAA"].delisted_at = make_timestamp(2024, 1, 9);
+    config.listing_windows["BBB"].delisted_at = make_timestamp(2024, 1, 7);
+    config.listing_windows["CCC"].delisted_at = make_timestamp(2024, 1, 7);
+    config.listing_windows["DDD"].delisted_at = make_timestamp(2024, 2, 1);
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    for (int day : {5, 8, 10, 11}) {
+        feed->add_bar(make_bar("XYZ", 2024, 1, day, 50, 50, 50, 50));
+    }
+    BacktestEngine engine(config);
+    engine.set_data_feed(std::move(feed));
+    auto result = engine.run();
+    ASSERT_EQ(result.delisting_events.size(), 3u);
+    EXPECT_EQ(result.delisting_events[0].symbol, "BBB");
+    EXPECT_EQ(result.delisting_events[1].symbol, "CCC");
+    EXPECT_EQ(result.delisting_events[2].symbol, "AAA");
+    EXPECT_EQ(result.delisting_events[2].timestamp, make_timestamp(2024, 1, 10));
 }
 
 } // namespace
