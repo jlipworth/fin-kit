@@ -456,21 +456,7 @@ public:
             return side == OrderSide::Buy ? stopped_buys : stopped_sells;
         };
 
-        // Market orders trade first and on-close exits last. An on-close entry keeps its
-        // place in the queue: its own stop and target must not trade before it.
-        queue_.assign(bucket.begin(), bucket.end());
-        const auto phase = [this, held](OrderId id) {
-            const Order& order = orders_[id.id - 1];
-            if (order.type == OrderType::Market) {
-                return 0;
-            }
-            const bool on_close = order.type == OrderType::MOC || order.type == OrderType::LOC;
-            return on_close && closable(order.side, held) > 0.0 ? 2 : 1;
-        };
-        if (!std::ranges::is_sorted(queue_, {}, phase)) {
-            std::ranges::stable_sort(queue_, {}, phase);
-        }
-
+        arrange_queue(bucket, held);
         for (const auto& id : queue_) {
             Order& order = orders_[id.id - 1];
             const double room = closable(order.side, held);
@@ -618,6 +604,40 @@ private:
     [[nodiscard]] static auto fits_opposite(const Order& order, double position) -> bool {
         const double room = closable(order.side, position);
         return room > 1e-10 && order.quantity - order.filled_quantity <= room + 1e-10;
+    }
+
+    /// Fill `queue_` with the orders in execution order, each group oldest first: market
+    /// orders, then the rest, then on-close exits. On-close orders are exits if together they
+    /// do no more than close what the market orders leave of `position`. If not, there is an
+    /// entry among them, and they stay with the rest: its own stop and target must not trade
+    /// before it.
+    void arrange_queue(const vector<OrderId>& bucket, double position) {
+        const auto is_on_close = [](const Order& order) {
+            return order.type == OrderType::MOC || order.type == OrderType::LOC;
+        };
+        double buys = 0.0; // on close
+        double sells = 0.0;
+        for (const auto& id : bucket) {
+            const Order& order = orders_[id.id - 1];
+            const double unfilled = order.quantity - order.filled_quantity;
+            if (order.type == OrderType::Market) {
+                position += order.side == OrderSide::Buy ? unfilled : -unfilled;
+            } else if (is_on_close(order)) {
+                (order.side == OrderSide::Buy ? buys : sells) += unfilled;
+            }
+        }
+        const auto group = [&](OrderId id) {
+            const Order& order = orders_[id.id - 1];
+            if (order.type == OrderType::Market) {
+                return 0;
+            }
+            const double claimed = order.side == OrderSide::Buy ? buys : sells;
+            return is_on_close(order) && claimed <= closable(order.side, position) + 1e-10 ? 2 : 1;
+        };
+        queue_.assign(bucket.begin(), bucket.end());
+        if (!std::ranges::is_sorted(queue_, {}, group)) {
+            std::ranges::stable_sort(queue_, {}, group);
+        }
     }
 
     /// Returns the new position.

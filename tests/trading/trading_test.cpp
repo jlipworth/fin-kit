@@ -1431,7 +1431,25 @@ TEST(TradingTest, OnCloseEntryFillsBeforeItsExits) {
     }
 }
 
-// The same when either of them trades on the bar on which the protective stop does.
+// The same when the entry comes with the exit from an opposite position, in one order or two.
+TEST(TradingTest, OnCloseReversalFillsBeforeItsExits) {
+    using Orders = std::vector<std::pair<OrderType, double>>;
+    for (const auto& sells :
+         {Orders{{OrderType::MOC, 200.0}}, Orders{{OrderType::MOC, 100.0}, {OrderType::MOC, 100.0}},
+          Orders{{OrderType::Market, 100.0}, {OrderType::MOC, 100.0}}}) {
+        auto eng = engine_holding_100();
+        for (const auto& [type, qty] : sells) {
+            (void)eng.submit_order(gtc_order(type, OrderSide::Sell, qty));
+        }
+        (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Buy, 100.0, 105.0));
+        (void)eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Buy, 100.0, 90.0));
+        eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 106, 99, 100)); // touches the stop
+        eng.on_bar(make_bar("SPY", 2024, 1, 4, 88, 88, 88, 88));
+        EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+    }
+}
+
+// An oversized stop and an exit are cut separately even if one trades on the stop's own bar.
 TEST(TradingTest, OversizedStopAndExitAreCutSeparatelyWithinABar) {
     auto eng = engine_holding_100();
     (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 95.0));
