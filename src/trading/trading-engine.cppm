@@ -450,17 +450,22 @@ public:
         const int bar_date = utc_day_number(bar.timestamp);
         bool any_changed = false;
         double held = position(bar.symbol);
-        // What protective stops closed on this bar and no other exit has given up yet.
-        double stopped_buys = 0.0;
-        double stopped_sells = 0.0;
-        auto stopped = [&](OrderSide side) -> double& {
+        StoppedQuantity stopped_buys;
+        StoppedQuantity stopped_sells;
+        auto stopped = [&](OrderSide side) -> StoppedQuantity& {
             return side == OrderSide::Buy ? stopped_buys : stopped_sells;
         };
 
-        // Market orders trade at the bar's first price and on-close orders at its last
+        // Market orders trade first and on-close exits last. An on-close entry keeps its
+        // place in the queue: its own stop and target must not trade before it.
         queue_.assign(bucket.begin(), bucket.end());
-        const auto phase = [this](OrderId id) {
-            return execution_phase(orders_[id.id - 1].type);
+        const auto phase = [this, held](OrderId id) {
+            const Order& order = orders_[id.id - 1];
+            if (order.type == OrderType::Market) {
+                return 0;
+            }
+            const bool on_close = order.type == OrderType::MOC || order.type == OrderType::LOC;
+            return on_close && closable(order.side, held) > 0.0 ? 2 : 1;
         };
         if (!std::ranges::is_sorted(queue_, {}, phase)) {
             std::ranges::stable_sort(queue_, {}, phase);
@@ -503,9 +508,14 @@ public:
                 }
             } else if (fill_opt) {
                 // An exit does not close again what a stop just closed.
-                double& closed = stopped(order.side);
-                if (const double cut = std::min(closed, fill_opt->quantity - room); cut > 1e-10) {
-                    closed -= cut;
+                StoppedQuantity& closed = stopped(order.side);
+                const bool is_stop = is_stop_type(order.type);
+                const double available = is_stop ? closed.total : closed.unclaimed;
+                if (const double cut = std::min(available, fill_opt->quantity - room);
+                    cut > 1e-10) {
+                    if (!is_stop) {
+                        closed.unclaimed -= cut;
+                    }
                     fill_opt->quantity -= cut;
                     give_up(order, cut);
                     any_changed = true;
@@ -545,7 +555,8 @@ public:
                 any_changed = true;
                 held = apply_to_position(fill);
                 if (order.reduce_only) {
-                    stopped(order.side) += fill.quantity;
+                    stopped(order.side).total += fill.quantity;
+                    stopped(order.side).unclaimed += fill.quantity;
                 }
                 adopt_protective_stops(bucket, held);
             }
@@ -590,17 +601,13 @@ private:
         return order.status == OrderStatus::Working || order.status == OrderStatus::PartialFill;
     }
 
-    [[nodiscard]] static auto execution_phase(OrderType type) -> int {
-        switch (type) {
-        case OrderType::Market:
-            return 0;
-        case OrderType::MOC:
-        case OrderType::LOC:
-            return 2;
-        default:
-            return 1;
-        }
-    }
+    /// What protective stops on one side closed on a bar. Each oversized stop is cut by up to
+    /// `total` on its own account; the other exits share `unclaimed`, which shrinks as they
+    /// give it up.
+    struct StoppedQuantity {
+        double total{0.0};
+        double unclaimed{0.0};
+    };
 
     /// How much of `position` an order on `side` can close.
     [[nodiscard]] static auto closable(OrderSide side, double position) -> double {
@@ -643,14 +650,13 @@ private:
     }
 
     /// Settle the working orders on `side` once a bar's fills are in and have left
-    /// `position`. Protective stops without a position end. If any filled, for a
-    /// quantity `stopped`, the other orders give up what they exceed the position by, but
-    /// no more than `stopped`:
+    /// `position`. Protective stops without a position end. If any filled, the other
+    /// orders give up what they exceed the position by, but no more than `stopped`:
     /// - a stop larger than the position is cut on its own account. It becomes protective,
     ///   and shares the position, once it fits;
     /// - other exits claim the position together, so they are cut together, newest first.
     void settle_exits(const vector<OrderId>& bucket, OrderSide side, double position,
-                      double stopped) {
+                      const StoppedQuantity& stopped) {
         const double room = closable(side, position);
         double excess = -room; // of the exits that are not stops
         for (const auto& id : bucket) {
@@ -666,13 +672,13 @@ private:
                 }
             } else if (!is_stop_type(order.type)) {
                 excess += unfilled;
-            } else if (const double cut = std::min(stopped, unfilled - room); cut > 1e-10) {
+            } else if (const double cut = std::min(stopped.total, unfilled - room); cut > 1e-10) {
                 give_up(order, cut);
                 order.reduce_only = is_live(order) && fits_opposite(order, position);
             }
         }
 
-        double to_cut = std::min(stopped, excess);
+        double to_cut = std::min(stopped.unclaimed, excess);
         for (auto it = bucket.rbegin(); it != bucket.rend() && to_cut > 1e-10; ++it) {
             Order& order = orders_[it->id - 1];
             if (!is_live(order) || order.side != side || is_stop_type(order.type)) {

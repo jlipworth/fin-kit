@@ -83,8 +83,9 @@ inline void require_deliverable(const finkit::types::Bond& bond,
     const bool too_short = futures.min_maturity_years > 0.0 &&
                            bond.maturity < add_years(first_day, futures.min_maturity_years);
     const bool two_year = futures.product == finkit::types::TreasuryFuturesProduct::TU;
+    // No bond runs for more than 100 years, and QuantLib's dates end in 2199
     const bool too_long =
-        futures.max_maturity_years > 0.0 &&
+        futures.max_maturity_years > 0.0 && futures.max_maturity_years <= 100.0 &&
         bond.maturity > (two_year
                              ? ql::Date::endOfMonth(add_years(last_day, futures.max_maturity_years))
                              : add_years(first_day, futures.max_maturity_years));

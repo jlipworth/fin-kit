@@ -175,10 +175,18 @@ supported), if its symbol is not listed, or if it would short a hard-to-borrow s
 
 ### Order of Execution Within a Bar
 
-A symbol's orders execute in the order in which a bar's prices occur: market orders first,
-then limit and stop orders, then `MOC` and `LOC`. Within each group, the oldest goes first.
-With `NextBarOpenFillModel`, a market exit therefore trades at the open even if an older stop
-triggers later in the bar.
+A symbol's orders execute in three groups: market orders, then limit and stop orders, then
+`MOC` and `LOC` orders that close a position held since before the bar. Within each group, the
+oldest goes first. With `NextBarOpenFillModel`, a market exit therefore trades at the open even
+if an older stop triggers later in the bar.
+
+This only approximates the order of prices within the bar:
+
+- Limit and stop orders execute oldest first, even if a newer one could already trade at the
+  open.
+- A `MOC` or `LOC` *entry* belongs to the second group, so that a stop and target submitted
+  after it cannot trade first. They can trade on the entry's own bar, although its prices came
+  before the close. Submit them on the next bar to avoid that.
 
 ### Protective Stops
 

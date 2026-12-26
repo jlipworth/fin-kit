@@ -304,7 +304,8 @@ auto discount_factor(const ql::YieldTermStructure& curve, const ql::Date& date) 
 /// published the next business day. The curve ends at its last pillar, or at the next business day
 /// after an SR1 month that ends on a non-business day, whose last overnight rate runs until then.
 /// If a later instrument follows such a month, that one rate comes from the next segment, and
-/// the contract reprices only to within about 1bp.
+/// the contract reprices only approximately: within about 1bp if a future follows, but
+/// several bp off if a swap ends within days of it.
 [[nodiscard]] auto
 bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>& futures,
                      const vector<OISQuote>& swaps, const ql::Date& settle_date,
@@ -439,7 +440,7 @@ bootstrap_ois_curve(const vector<OISQuote>& quotes, Currency currency,
 /// Result of Fed probability calculation from futures
 struct FedProbabilityResult {
     ql::Date meeting_date;
-    double current_target_rate{0.0}; // Current Fed target rate
+    double current_target_rate{0.0}; // The EFFR passed in
     double implied_rate_pre{0.0};    // Implied rate before meeting
     double implied_rate_post{0.0};   // Implied rate after meeting
     double expected_move_bps{0.0};   // Expected move in bps
@@ -468,7 +469,8 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
 ///
 /// `current_target_rate` must be the current effective fed funds rate (EFFR), which is what the
 /// futures settle on. The midpoint or a bound of the FOMC's target range is not: with EFFR at
-/// 4.33%, passing the 4.375% midpoint reads as a 45% chance of a cut when none is priced.
+/// 4.33%, passing the 4.375% midpoint can read as a 45% chance of a cut when none is
+/// priced (the figure depends on the meeting date).
 ///
 /// A new target takes effect the day after the meeting. The post-meeting rate comes from:
 /// - `next_month_futures_price` when supplied and at most 10 days of the month are left after

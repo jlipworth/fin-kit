@@ -1407,6 +1407,51 @@ TEST(TradingTest, OrdersTradeInTheOrderOfTheBarsPrices) {
     EXPECT_EQ(run({market(30), market(20)}), (Fills{{30, 100}, {20, 100}})); // then FIFO
 }
 
+// Its own stop and target may trade earlier in the bar, but not before the entry is in.
+TEST(TradingTest, OnCloseEntryFillsBeforeItsExits) {
+    const auto run = [](std::unique_ptr<IFillModel> model, OrderType entry, OrderSide side) {
+        BacktestExecutionEngine eng{BacktestExecutionConfig{.default_slippage_bps = 0.0}};
+        eng.set_fill_model(std::move(model));
+        const bool buy = side == OrderSide::Buy;
+        const OrderSide exit = buy ? OrderSide::Sell : OrderSide::Buy;
+        (void)eng.submit_order(gtc_order(entry, side, 100.0, buy ? 200.0 : 1.0));
+        (void)eng.submit_order(gtc_order(OrderType::Stop, exit, 100.0, buy ? 95.0 : 105.0));
+        (void)eng.submit_order(gtc_order(OrderType::Limit, exit, 100.0, buy ? 110.0 : 90.0));
+        eng.on_bar(make_bar("SPY", 2024, 1, 2, 100, 115, 85, 100)); // touches both exits
+        EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+        eng.on_bar(make_bar("SPY", 2024, 1, 3, 112, 112, 112, 112));
+        eng.on_bar(make_bar("SPY", 2024, 1, 4, 88, 88, 88, 88));
+        EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+    };
+    for (const auto entry : {OrderType::MOC, OrderType::LOC}) {
+        for (const auto side : {OrderSide::Buy, OrderSide::Sell}) {
+            run(std::make_unique<CloseFillModel>(), entry, side);
+            run(std::make_unique<NextBarOpenFillModel>(), entry, side);
+        }
+    }
+}
+
+// The same when either of them trades on the bar on which the protective stop does.
+TEST(TradingTest, OversizedStopAndExitAreCutSeparatelyWithinABar) {
+    auto eng = engine_holding_100();
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 95.0));
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 120.0, 94.0));
+    const OrderId target =
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 100.0, 120.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 90, 90));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), -20.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(target)->quantity, 50.0);
+
+    auto other = engine_holding_100();
+    (void)other.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 95.0));
+    const OrderId large =
+        other.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 200.0, 88.0));
+    (void)other.submit_order(gtc_order(OrderType::MOC, OrderSide::Sell, 100.0));
+    other.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 90, 92));
+    EXPECT_DOUBLE_EQ(other.position("SPY"), 0.0);
+    EXPECT_DOUBLE_EQ(other.get_order(large)->quantity, 150.0);
+}
+
 // Cutting an oversized stop does not stand in for cutting an exit that no longer fits.
 TEST(TradingTest, OversizedStopDoesNotShieldATargetThatNoLongerFits) {
     auto eng = engine_holding_100();

@@ -92,7 +92,7 @@ Delivery is assumed on the first delivery day, or on `settle_date` if later.
 
 Bonds that have matured by delivery, that fall outside the contract's `min_maturity_years` to
 `max_maturity_years`, or whose clean price is not positive and finite, are listed in
-`skipped_cusips` and not ranked. A maturity limit of 0.0 (the default) is not applied, so pass
+`skipped_cusips` and not ranked. A maturity limit of 0.0 (the default), or a maximum above 100, is not applied, so pass
 only deliverable bonds or set the limits. Limits on a note's original term are not checked. If the futures price is not positive and
 finite, or the settlement or first delivery date is unset, every bond is skipped and
 `ctd_cusip` is empty.

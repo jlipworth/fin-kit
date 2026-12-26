@@ -52,7 +52,8 @@ SR1 month ending on a non-business day, where the curve extends to the next
 business day because the last overnight rate runs until then. For example, a curve
 ending with the May 2025 SR1 has its last pillar on Sunday 1 June and a
 `maxDate()` of Monday 2 June. If a later instrument follows such a month, the contract
-reprices only to within about 1bp, because that last rate belongs to the next segment.
+reprices only approximately, because that last rate belongs to the next segment: within
+about 1bp if a future follows, but several bp off if a swap ends within days of it.
 
 Both bootstrap functions report problems through `success` and `error_message`
 rather than throwing.
@@ -137,8 +138,8 @@ An exact 25bp multiple puts all the probability on the lower bracket.
 
 Pass the current effective fed funds rate (EFFR) as `current_target_rate`, not the midpoint or
 a bound of the FOMC's target range. Fed Funds futures settle on the average EFFR, which usually
-differs from the midpoint. With EFFR at 4.33% and no move priced, the 4.375% midpoint gives a
-45% chance of a cut.
+differs from the midpoint. With EFFR at 4.33% and no move priced, the 4.375% midpoint can give a
+45% chance of a cut; the figure depends on the meeting date.
 
 A new target takes effect the day after the meeting, so the contract for the following
 month settles entirely at the new rate. When `next_month_futures_price` is supplied and at most

@@ -443,6 +443,11 @@ TEST(TreasuryBasisTest, BasketHonoursTheContractMaturityRange) {
     EXPECT_EQ(basket.skipped_cusips, (std::vector<std::string>{"2Y", "6Y5M", "8Y"}));
     EXPECT_EQ(basket.bonds.size(), 2U);
 
+    for (const double unlimited : {200.0, std::numeric_limits<double>::infinity()}) {
+        futures.max_maturity_years = unlimited;
+        EXPECT_EQ(analyze_basket(futures, bonds, settle, repo).bonds.size(), 3U);
+    }
+
     // TU counts its maximum from the last day of the delivery month, so the 2-year note
     // issued at the end of it is deliverable
     futures.product = TreasuryFuturesProduct::TU;
