@@ -250,8 +250,9 @@ struct BacktestExecutionConfig {
 // Backtest Execution Engine
 // ============================================================================
 
-/// Matches working orders against bars, within a symbol in the order of the bar's prices:
-/// market orders, then all others, then on-close orders, each first in first out.
+/// Matches working orders against bars, within a symbol roughly in the order of the bar's
+/// prices: market orders, then all others, then on-close exits, each first in first out.
+/// See arrange_queue() for which on-close orders count as exits.
 ///
 /// Protective stops. A resting Stop or StopLimit order on the opposite side of the
 /// open position and no larger than it is a protective stop (Order::reduce_only),
@@ -450,6 +451,7 @@ public:
         const int bar_date = utc_day_number(bar.timestamp);
         bool any_changed = false;
         double held = position(bar.symbol);
+        stop_cuts_.clear();
         StoppedQuantity stopped_buys;
         StoppedQuantity stopped_sells;
         auto stopped = [&](OrderSide side) -> StoppedQuantity& {
@@ -499,7 +501,9 @@ public:
                 const double available = is_stop ? closed.total : closed.unclaimed;
                 if (const double cut = std::min(available, fill_opt->quantity - room);
                     cut > 1e-10) {
-                    if (!is_stop) {
+                    if (is_stop) {
+                        stop_cuts_.emplace_back(id, cut);
+                    } else {
                         closed.unclaimed -= cut;
                     }
                     fill_opt->quantity -= cut;
@@ -607,10 +611,10 @@ private:
     }
 
     /// Fill `queue_` with the orders in execution order, each group oldest first: market
-    /// orders, then the rest, then on-close exits. On-close orders are exits if together they
-    /// do no more than close what the market orders leave of `position`. If not, there is an
-    /// entry among them, and they stay with the rest: its own stop and target must not trade
-    /// before it.
+    /// orders, then the rest, then on-close exits. On-close orders are exits if together, buys
+    /// and sells, they do no more than close what the market orders leave of `position`. If not,
+    /// there is an entry among them, and they stay with the rest: its own stop and target must not
+    /// trade before it.
     void arrange_queue(const vector<OrderId>& bucket, double position) {
         const auto is_on_close = [](const Order& order) {
             return order.type == OrderType::MOC || order.type == OrderType::LOC;
@@ -626,13 +630,14 @@ private:
                 (order.side == OrderSide::Buy ? buys : sells) += unfilled;
             }
         }
+        const bool exits_only = buys <= closable(OrderSide::Buy, position) + 1e-10 &&
+                                sells <= closable(OrderSide::Sell, position) + 1e-10;
         const auto group = [&](OrderId id) {
             const Order& order = orders_[id.id - 1];
             if (order.type == OrderType::Market) {
                 return 0;
             }
-            const double claimed = order.side == OrderSide::Buy ? buys : sells;
-            return is_on_close(order) && claimed <= closable(order.side, position) + 1e-10 ? 2 : 1;
+            return exits_only && is_on_close(order) ? 2 : 1;
         };
         queue_.assign(bucket.begin(), bucket.end());
         if (!std::ranges::is_sorted(queue_, {}, group)) {
@@ -669,6 +674,13 @@ private:
         }
     }
 
+    /// What an oversized stop gave up when it filled on the current bar.
+    [[nodiscard]] auto cut_within_bar(OrderId id) const -> double {
+        const auto it = std::ranges::find_if(
+            stop_cuts_, [id](const auto& entry) { return entry.first.id == id.id; });
+        return it != stop_cuts_.end() ? it->second : 0.0;
+    }
+
     /// Settle the working orders on `side` once a bar's fills are in and have left
     /// `position`. Protective stops without a position end. If any filled, the other
     /// orders give up what they exceed the position by, but no more than `stopped`:
@@ -692,7 +704,9 @@ private:
                 }
             } else if (!is_stop_type(order.type)) {
                 excess += unfilled;
-            } else if (const double cut = std::min(stopped.total, unfilled - room); cut > 1e-10) {
+            } else if (const double cut =
+                           std::min(stopped.total - cut_within_bar(id), unfilled - room);
+                       cut > 1e-10) {
                 give_up(order, cut);
                 order.reduce_only = is_live(order) && fits_opposite(order, position);
             }
@@ -767,7 +781,10 @@ private:
     vector<Order> orders_;
     vector<vector<Fill>> fills_by_order_;
     unordered_map<string, vector<OrderId>> working_by_symbol_; // FIFO within each symbol
-    vector<OrderId> queue_; // Scratch for on_bar: one symbol's orders in execution order
+    // Scratch for on_bar: one symbol's orders in execution order, and what its oversized
+    // stops gave up when they filled
+    vector<OrderId> queue_;
+    vector<std::pair<OrderId, double>> stop_cuts_;
     vector<Fill> pending_fills_;
     unordered_map<string, double> positions_; // Net filled quantity by symbol
     ChangedSymbols changed_;

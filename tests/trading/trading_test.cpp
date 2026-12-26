@@ -1449,6 +1449,42 @@ TEST(TradingTest, OnCloseReversalFillsBeforeItsExits) {
     }
 }
 
+// An exit and an unrelated re-entry on one close: the exit still gives way to the stop.
+TEST(TradingTest, OnCloseExitDoesNotCloseAnOnCloseEntry) {
+    auto eng = engine_holding_100();
+    eng.set_fill_model(std::make_unique<NextBarOpenFillModel>());
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 95.0));
+    (void)eng.submit_order(gtc_order(OrderType::MOC, OrderSide::Sell, 100.0));
+    (void)eng.submit_order(gtc_order(OrderType::MOC, OrderSide::Buy, 100.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 90, 92));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 100.0);
+}
+
+/// Fills at the close, at most 100 a bar.
+class CappedFillModel : public CloseFillModel {
+public:
+    auto simulate_fill(const Order& order, const BarEvent& bar, double slippage_bps,
+                       double half_spread_bps) -> std::optional<Fill> override {
+        auto fill = CloseFillModel::simulate_fill(order, bar, slippage_bps, half_spread_bps);
+        if (fill) {
+            fill->quantity = std::min(fill->quantity, 100.0);
+        }
+        return fill;
+    }
+};
+
+TEST(TradingTest, PartlyFilledOversizedStopIsCutOnce) {
+    auto eng = engine_holding_100();
+    eng.set_fill_model(std::make_unique<CappedFillModel>());
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 20.0, 95.0));
+    const OrderId large =
+        eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 150.0, 94.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 90, 92));
+    EXPECT_DOUBLE_EQ(eng.get_order(large)->quantity, 130.0);
+    eng.on_bar(make_bar("SPY", 2024, 1, 4, 92, 92, 92, 92));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), -50.0);
+}
+
 // An oversized stop and an exit are cut separately even if one trades on the stop's own bar.
 TEST(TradingTest, OversizedStopAndExitAreCutSeparatelyWithinABar) {
     auto eng = engine_holding_100();

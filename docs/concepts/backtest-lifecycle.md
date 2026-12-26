@@ -183,11 +183,16 @@ This only approximates the order of prices within the bar:
 
 - Limit and stop orders execute oldest first, even if a newer one could already trade at the
   open.
-- `MOC` and `LOC` orders count as exits only if together they do no more than close the
-  position that the market orders leave. If they open or reverse one, they belong to the second
+- `MOC` and `LOC` orders count as exits only if all of them together, buys and sells, do no
+  more than close the position that the market orders leave. Otherwise they all belong to the second
   group, so that a stop and target submitted after the entry cannot trade before it. The stop
   and target can then trade on the entry's own bar, at prices from before the close. Submit
   them on the next bar to avoid that.
+- Limit and stop orders are not considered in that decision. If a limit exit fills on the bar
+  on which an on-close order was meant to close the same position, the on-close order opens the
+  opposite one, and a stop and target submitted for it may trade first. If a limit order opens
+  the position that an on-close order is to close on the same bar, submit the entry first, then
+  the stop, then the on-close exit. Cancel the other exits of a position before reversing it.
 
 ### Protective Stops
 
