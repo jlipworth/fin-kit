@@ -8,6 +8,8 @@
 /// - Statistics that cannot be computed (fewer than 2 observations, zero risk in a
 ///   denominator, periods_per_year not a finite positive number) are 0.
 /// - NaN in the returns propagates to every statistic (given at least 2 observations).
+/// - Wealth at or below 0 is a total loss: nothing compounds from there, so later returns
+///   change neither the total return nor the drawdown.
 
 module;
 
@@ -57,11 +59,20 @@ inline auto downside_deviation(std::span<const double> returns, double target) -
     return std::sqrt(sum_sq / static_cast<double>(returns.size()));
 }
 
+/// Wealth after another period. Once it is lost, only undefined returns still matter;
+/// compounding would let two losses beyond -100% multiply to a gain.
+inline auto compound(double wealth, double ret) -> double {
+    if (wealth > 0.0) {
+        return wealth * (1.0 + ret);
+    }
+    return std::isfinite(ret) ? wealth : QUIET_NAN;
+}
+
 /// Final wealth per unit invested
 inline auto compound_growth(std::span<const double> returns) -> double {
     double growth = 1.0;
     for (const double ret : returns) {
-        growth *= 1.0 + ret;
+        growth = compound(growth, ret);
     }
     return growth;
 }
@@ -148,7 +159,7 @@ auto max_drawdown(span<const double> returns) -> double {
     double max_dd = 0.0;
 
     for (const double ret : returns) {
-        current *= (1.0 + ret);
+        current = detail::compound(current, ret);
         if (!std::isfinite(current)) {
             return detail::QUIET_NAN;
         }

@@ -39,6 +39,21 @@ Non-finite inputs only affect the windows that contain them (`ewma` and `ewma_st
 have infinite memory, so there a NaN persists). `rolling_percentile_rank` is NaN for
 every window containing NaN or an infinity.
 
+These functions and `RollingAccumulator` update sums and moments incrementally in
+amortized O(1). They recompute them exactly from the window periodically, and whenever
+cancellation or a mean far from the reference point of the deviations would cost
+precision. Accuracy, tested for windows up to 100:
+
+- `rolling_sum` and `rolling_mean`: within 1e-9 of the sum (mean) of absolute values in
+  the window, and typically far better. Not bit-identical to a direct sum, except for a
+  window of 1, which returns the input.
+- Standard deviation, variance, skewness, kurtosis, z-score, `rolling_correlation` and
+  `rolling_beta`: within a relative 1e-7 (skewness, kurtosis and z-score below 1, and
+  correlation: absolute; beta: relative to the ratio of the standard deviations).
+
+`rolling_zscore` is 0 for a window without variation, and NaN if the variance overflows
+(deviations above roughly 1e154).
+
 ```cpp
 auto rolling_stats(span<const double> data, size_t window) -> RollingStats;
 auto rolling_mean(span<const double> data, size_t window) -> vector<double>;
@@ -86,6 +101,10 @@ auto rolling_beta(span<const double> y, span<const double> x,
                   size_t window) -> vector<double>;
 ```
 
+Correlation and beta are 0 for a series without variation. They are NaN if a variance
+they depend on overflows (deviations above roughly 1e154), as an overflow says nothing
+about the relationship.
+
 `to_correlation_matrix` returns 0 between an asset without variance and any other,
 and NaN for every entry involving a non-finite variance or covariance.
 
@@ -125,6 +144,13 @@ auto analyze_signal_decay(span<const double> signals,
 auto calculate_pacf(span<const double> data, size_t max_lag) -> vector<double>;
 auto test_stationarity(span<const double> data) -> StationarityResult;
 ```
+
+`analyze_signal_decay` accepts rows of `returns_matrix` that differ in length from
+`signals`, since longer horizons have fewer forward returns. Both `ic_by_horizon` and
+`cumulative_return` then use the common prefix. The IC is NaN if that has fewer than 2
+values.
+
+`calculate_autocorrelation` is NaN if the variance overflows.
 
 `calculate_pacf` returns `max_lag + 1` values, all NaN if the data contains a
 non-finite value.
@@ -174,6 +200,9 @@ auto calculate_return_metrics(span<const double> returns,
 ```
 
 NaN in the returns (at least 2 observations) makes every statistic NaN.
+Wealth at or below 0 is a total loss: nothing compounds from there, so later returns
+change neither `total_return` nor `max_drawdown`, and the CAGR is -100%. A loss beyond
+-100% keeps its size: `{-1.5, -3.0}` has a total return of -1.5 and a drawdown of 1.5.
 `max_drawdown` is also NaN if an infinite return or overflow makes wealth non-finite.
 
 ## Usage

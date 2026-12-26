@@ -2,6 +2,7 @@
 /// @brief Tests for finkit.stats: rolling, covariance, signals and returns partitions
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -62,6 +63,93 @@ auto batch_stats(span<const double> x) -> Batch {
                  .kurtosis = static_cast<double>(n * (n + 1) / ((n - 1) * (n - 2) * (n - 3)) * m4 /
                                                      (s2 * s2) -
                                                  3 * (n - 1) * (n - 1) / ((n - 2) * (n - 3)))};
+}
+
+/// Unevaluated sum of two doubles (about 32 digits). long double is no substitute: it is
+/// plain double on some platforms.
+struct DoubleDouble {
+    double hi{0.0};
+    double lo{0.0};
+};
+
+auto renormalize(double a, double b) -> DoubleDouble {
+    const double hi = a + b;
+    return {.hi = hi, .lo = b - (hi - a)};
+}
+
+auto operator+(DoubleDouble a, DoubleDouble b) -> DoubleDouble {
+    const double hi = a.hi + b.hi;
+    const double v = hi - a.hi;
+    const double error = (a.hi - (hi - v)) + (b.hi - v);
+    return renormalize(hi, error + a.lo + b.lo);
+}
+
+auto operator*(DoubleDouble a, DoubleDouble b) -> DoubleDouble {
+    const double hi = a.hi * b.hi;
+    const double error = std::fma(a.hi, b.hi, -hi);
+    return renormalize(hi, error + a.hi * b.lo + a.lo * b.hi);
+}
+
+auto operator-(DoubleDouble a, DoubleDouble b) -> DoubleDouble {
+    return a + DoubleDouble{.hi = -b.hi, .lo = -b.lo};
+}
+
+auto operator/(DoubleDouble a, double b) -> DoubleDouble {
+    const double q = a.hi / b;
+    const DoubleDouble rest = a - DoubleDouble{.hi = q} * DoubleDouble{.hi = b};
+    return renormalize(q, rest.hi / b);
+}
+
+/// Reference statistics of one window of a pair of series, computed directly from its
+/// definition. Everything but the final, well-conditioned step is double-double.
+struct WindowReference {
+    double sum{0.0};
+    double magnitude{0.0}; // Sum of absolute values of x
+    double mean{0.0};
+    double last_deviation{0.0}; // Last x - mean(x)
+    double sxx{0.0};
+    double syy{0.0};
+    double sxy{0.0};
+    double m3{0.0};
+    double m4{0.0};
+};
+
+auto window_reference(span<const double> x, span<const double> y) -> WindowReference {
+    DoubleDouble sum_x;
+    DoubleDouble sum_y;
+    WindowReference ref;
+    for (size_t i = 0; i < x.size(); ++i) {
+        sum_x = sum_x + DoubleDouble{.hi = x[i]};
+        sum_y = sum_y + DoubleDouble{.hi = y[i]};
+        ref.magnitude += std::abs(x[i]);
+    }
+    const auto n = static_cast<double>(x.size());
+    const DoubleDouble mean_x = sum_x / n;
+    const DoubleDouble mean_y = sum_y / n;
+    DoubleDouble sxx;
+    DoubleDouble syy;
+    DoubleDouble sxy;
+    DoubleDouble m3;
+    DoubleDouble m4;
+    for (size_t i = 0; i < x.size(); ++i) {
+        const DoubleDouble dx = DoubleDouble{.hi = x[i]} - mean_x;
+        const DoubleDouble dy = DoubleDouble{.hi = y[i]} - mean_y;
+        const DoubleDouble dx2 = dx * dx;
+        sxx = sxx + dx2;
+        syy = syy + dy * dy;
+        sxy = sxy + dx * dy;
+        m3 = m3 + dx2 * dx;
+        m4 = m4 + dx2 * dx2;
+        ref.last_deviation = dx.hi;
+    }
+    ref.sum = sum_x.hi;
+    ref.mean = mean_x.hi;
+    ref.sxx = sxx.hi;
+    ref.syy = syy.hi;
+    ref.sxy = sxy.hi;
+    ref.m3 = m3.hi;
+    ref.m4 = m4.hi;
+    return ref;
 }
 
 auto random_series(size_t n, uint64_t seed, double level = 0.0, double scale = 1.0) -> Series {
@@ -224,6 +312,26 @@ TEST(RollingAccumulatorTest, MatchesBatchWhileFillingAndSliding) {
             EXPECT_TRUE(std::isnan(acc.variance()));
         }
     }
+}
+
+TEST(RollingAccumulatorTest, LeadingOutlierDoesNotCauseRepeatedRecomputation) {
+    // The mean stays hundreds of standard deviations from the first value while filling
+    constexpr size_t WINDOW = 60000;
+    Series x = random_series(WINDOW, 53);
+    const auto fill_time = [&x] {
+        const auto start = std::chrono::steady_clock::now();
+        RollingAccumulator acc(WINDOW);
+        for (const double v : x) {
+            acc.push(v);
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        EXPECT_NEAR(acc.variance(), batch_stats(x).variance, 1e-9 * acc.variance());
+        return elapsed.count();
+    };
+    const double ordinary = fill_time();
+    x[0] = 1e9;
+    // Quadratic if every push recomputes: thousands of times slower
+    EXPECT_LT(fill_time(), 0.1 + 20.0 * ordinary);
 }
 
 TEST(RollingAccumulatorTest, RecoversAfterNonFiniteEviction) {
@@ -531,6 +639,42 @@ TEST(NegligibleVariance, OverflowingLevelIsNotMistakenForConstant) {
     EXPECT_EQ(calculate_autocorrelation(flat, 1), 0.0);
     EXPECT_EQ(correlation(flat, flat), 0.0);
     EXPECT_EQ(rolling_zscore(flat, 3)[3], 0.0);
+}
+
+TEST(RollingSum, WindowOfOneReturnsTheInputExactly) {
+    const Series x{0.1, 0.7, 0.3, 1e-3, 0.2, NAN_VALUE, INF, -INF, 0.4};
+    expect_series(rolling_sum(x, 1), x);
+    expect_series(rolling_mean(x, 1), x);
+}
+
+TEST(RollingZscore, SmallDeviationsAtHighLevelAreExact) {
+    // Both deviations are multiples of the spacing of doubles, but their mean is not
+    const auto z = rolling_zscore(Series{1e6, 1e6 + 2e-9}, 2);
+    EXPECT_NEAR(z[1], std::sqrt(0.5), 1e-15);
+}
+
+TEST(RollingStatsTest, FourthMomentRecoversFromOverflow) {
+    // The fourth moment hovers around the largest double while the variance stays ordinary
+    constexpr size_t WINDOW = 20;
+    constexpr double SCALE = 4e76;
+    const Series unit = random_series(500, 50);
+    Series x = unit;
+    for (double& v : x) {
+        v *= SCALE;
+    }
+    const auto stats = rolling_stats(x, WINDOW);
+    const auto expected = rolling_stats(unit, WINDOW);
+    size_t finite = 0;
+    for (size_t i = WINDOW - 1; i < x.size(); ++i) {
+        const auto w = window_ending_at(unit, i, WINDOW);
+        if (window_reference(w, w).m4 * SCALE * SCALE * SCALE * SCALE < 1e308) {
+            ++finite;
+            ASSERT_NEAR(stats.skewness[i], expected.skewness[i], 1e-8) << i;
+            ASSERT_NEAR(stats.kurtosis[i], expected.kurtosis[i], 1e-8) << i;
+        }
+    }
+    EXPECT_GT(finite, 100U);
+    EXPECT_LT(finite, 400U);
 }
 
 // ============================================================================
@@ -858,6 +1002,326 @@ TEST(RollingPair, GuardsAndConstants) {
     }
 }
 
+TEST(RollingPair, CovarianceRecoversFromOverflow) {
+    // Sliding from {a, 0, 0, 0, 0} to {0, 0, 0, 0, a} against {-b, ...} to {..., b} changes
+    // sxy by 1.6ab, which overflows, although all sums of both windows are representable
+    const Series x{1.4e154, 0, 0, 0, 0, 1.4e154, 0};
+    const Series y{-1e154, 0, 0, 0, 0, 1e154, 0};
+    const auto corr = rolling_correlation(x, y, 5);
+    const auto beta = rolling_beta(y, x, 5);
+    for (const size_t i : {5U, 6U}) {
+        EXPECT_NEAR(corr[i], 1.0, 1e-15) << i;
+        EXPECT_NEAR(beta[i], 1.0 / 1.4, 1e-15) << i;
+    }
+}
+
+TEST(OverflowedVariance, IsUndefinedRatherThanUnrelated) {
+    const Series x{1e200, 3e200, 2e200, 5e200};
+    const Series y{1, 2, 3, 4};
+    EXPECT_TRUE(std::isnan(correlation(x, y)));
+    EXPECT_TRUE(std::isnan(correlation(y, x)));
+    EXPECT_TRUE(std::isnan(correlation(x, Series(4, 1.0))));
+    EXPECT_TRUE(std::isnan(rolling_correlation(x, y, 4)[3]));
+    EXPECT_TRUE(std::isnan(rolling_beta(y, x, 4)[3]));
+    EXPECT_TRUE(std::isnan(rolling_zscore(x, 4)[3]));
+    // Deviations {a, a, -a, -a}: the lag-1 covariance a^2 is finite, the variance is not
+    EXPECT_TRUE(std::isnan(calculate_autocorrelation(Series{8e153, 8e153, -8e153, -8e153}, 1)));
+    // The slope of an overflowing y on an ordinary x is representable
+    EXPECT_NEAR(rolling_beta(x, y, 4)[3] / 1e200, 1.1, 1e-14);
+}
+
+// ============================================================================
+// Precision of all rolling functions
+// ============================================================================
+
+/// Documented accuracy of the rolling functions: sums and means relative to the sum (mean)
+/// of absolute values, everything else relative to its natural scale
+constexpr double SUM_TOLERANCE = 1e-9;
+constexpr double MOMENT_TOLERANCE = 1e-7;
+
+/// Spearman correlation straight from the definition of fractional ranks
+auto reference_ic(span<const double> x, span<const double> y) -> double {
+    const auto twice_centered_rank = [](span<const double> data, double value) {
+        const auto below = std::ranges::count_if(data, [value](double v) { return v < value; });
+        const auto above = std::ranges::count_if(data, [value](double v) { return v > value; });
+        return static_cast<double>(below - above);
+    };
+    double sxx = 0.0;
+    double syy = 0.0;
+    double sxy = 0.0;
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double rx = twice_centered_rank(x, x[i]);
+        const double ry = twice_centered_rank(y, y[i]);
+        sxx += rx * rx;
+        syy += ry * ry;
+        sxy += rx * ry;
+    }
+    return sxx == 0.0 || syy == 0.0 ? 0.0 : sxy / std::sqrt(sxx * syy);
+}
+
+/// Compare every rolling function of x (and y) with direct computations per window
+void expect_rolling_matches_reference(const Series& x, const Series& y, size_t window) {
+    const auto sum = rolling_sum(x, window);
+    const auto mean = rolling_mean(x, window);
+    const auto std_dev = rolling_std(x, window);
+    const auto zscore = rolling_zscore(x, window);
+    const auto rank = rolling_percentile_rank(x, window);
+    const auto lo = rolling_min(x, window);
+    const auto hi = rolling_max(x, window);
+    const auto stats = rolling_stats(x, window);
+    const auto corr = rolling_correlation(x, y, window);
+    const auto beta = rolling_beta(y, x, window);
+    const auto ic = rolling_ic(x, y, window);
+    RollingAccumulator acc(window);
+
+    const auto n = static_cast<double>(window);
+    const auto is_nan = [](double v) {
+        return std::isnan(v);
+    };
+    const auto is_constant = [](double variance, double level) {
+        return variance <= std::max(1e-30, std::pow(4.0 * 0x1p-52 * level, 2));
+    };
+
+    for (size_t i = 0; i < x.size(); ++i) {
+        acc.push(x[i]);
+        if (i + 1 < window) {
+            for (const auto* series :
+                 {&sum, &mean, &std_dev, &zscore, &rank, &lo, &hi, &stats.mean, &stats.variance,
+                  &stats.std_dev, &stats.skewness, &stats.kurtosis, &stats.min, &stats.max, &corr,
+                  &beta, &ic}) {
+                ASSERT_TRUE(std::isnan((*series)[i])) << i;
+            }
+            continue;
+        }
+        const auto wx = window_ending_at(x, i, window);
+        const auto wy = window_ending_at(y, i, window);
+        const bool nan_x = std::ranges::any_of(wx, is_nan);
+        const bool nan_y = std::ranges::any_of(wy, is_nan);
+
+        if (nan_x) {
+            for (const double v : {sum[i],
+                                   mean[i],
+                                   std_dev[i],
+                                   zscore[i],
+                                   rank[i],
+                                   lo[i],
+                                   hi[i],
+                                   stats.mean[i],
+                                   stats.variance[i],
+                                   stats.std_dev[i],
+                                   stats.skewness[i],
+                                   stats.kurtosis[i],
+                                   stats.min[i],
+                                   stats.max[i],
+                                   acc.mean(),
+                                   acc.variance(),
+                                   acc.std_dev(),
+                                   acc.min(),
+                                   acc.max(),
+                                   corr[i],
+                                   beta[i],
+                                   ic[i]}) {
+                ASSERT_TRUE(std::isnan(v)) << i;
+            }
+            continue;
+        }
+
+        const auto ref = window_reference(wx, wy);
+        const double mean_tolerance = SUM_TOLERANCE * ref.magnitude / n;
+        ASSERT_NEAR(sum[i], ref.sum, SUM_TOLERANCE * ref.magnitude) << i;
+        ASSERT_NEAR(mean[i], ref.mean, mean_tolerance) << i;
+        ASSERT_NEAR(stats.mean[i], ref.mean, mean_tolerance) << i;
+        ASSERT_NEAR(acc.mean(), ref.mean, mean_tolerance) << i;
+        for (const double v : {lo[i], stats.min[i], acc.min()}) {
+            ASSERT_EQ(v, std::ranges::min(wx)) << i;
+        }
+        for (const double v : {hi[i], stats.max[i], acc.max()}) {
+            ASSERT_EQ(v, std::ranges::max(wx)) << i;
+        }
+        if (window < 2) {
+            for (const double v : {std_dev[i], zscore[i], rank[i], stats.variance[i],
+                                   stats.std_dev[i], acc.variance(), corr[i], beta[i], ic[i]}) {
+                ASSERT_TRUE(std::isnan(v)) << i;
+            }
+            continue;
+        }
+
+        const auto below = std::ranges::count_if(wx, [&wx](double v) { return v < wx.back(); });
+        ASSERT_NEAR(rank[i], 100.0 * static_cast<double>(below) / (n - 1.0), 1e-12) << i;
+
+        const double variance = ref.sxx / (n - 1.0);
+        const bool constant_x = is_constant(variance, ref.mean);
+        if (constant_x) {
+            for (const double v : {std_dev[i], stats.std_dev[i], acc.std_dev(), zscore[i]}) {
+                ASSERT_EQ(v, 0.0) << i;
+            }
+            ASSERT_TRUE(std::isnan(stats.skewness[i]) && std::isnan(stats.kurtosis[i])) << i;
+        } else {
+            const double sd = std::sqrt(variance);
+            for (const double v : {std_dev[i], stats.std_dev[i], acc.std_dev()}) {
+                ASSERT_NEAR(v, sd, MOMENT_TOLERANCE * sd) << i;
+            }
+            for (const double v : {stats.variance[i], acc.variance()}) {
+                ASSERT_NEAR(v, variance, MOMENT_TOLERANCE * variance) << i;
+            }
+            const double z = ref.last_deviation / sd;
+            ASSERT_NEAR(zscore[i], z, MOMENT_TOLERANCE * std::max(1.0, std::abs(z))) << i;
+            if (window >= 4) {
+                const double skewness = n * ref.m3 / ((n - 1.0) * (n - 2.0) * sd * variance);
+                const double kurtosis =
+                    n * (n + 1.0) * ref.m4 /
+                        ((n - 1.0) * (n - 2.0) * (n - 3.0) * variance * variance) -
+                    3.0 * (n - 1.0) * (n - 1.0) / ((n - 2.0) * (n - 3.0));
+                ASSERT_NEAR(stats.skewness[i], skewness,
+                            MOMENT_TOLERANCE * std::max(1.0, std::abs(skewness)))
+                    << i;
+                ASSERT_NEAR(stats.kurtosis[i], kurtosis,
+                            MOMENT_TOLERANCE * std::max(1.0, std::abs(kurtosis)))
+                    << i;
+            }
+        }
+
+        if (nan_y) {
+            ASSERT_TRUE(std::isnan(corr[i]) && std::isnan(beta[i]) && std::isnan(ic[i])) << i;
+            continue;
+        }
+        const bool constant_y = is_constant(ref.syy / (n - 1.0), *std::ranges::max_element(wy));
+        const double expected_corr =
+            constant_x || constant_y ? 0.0 : ref.sxy / (std::sqrt(ref.sxx) * std::sqrt(ref.syy));
+        ASSERT_NEAR(corr[i], expected_corr, MOMENT_TOLERANCE) << i;
+        if (constant_x) {
+            ASSERT_EQ(beta[i], 0.0) << i;
+        } else {
+            ASSERT_NEAR(beta[i], ref.sxy / ref.sxx, MOMENT_TOLERANCE * std::sqrt(ref.syy / ref.sxx))
+                << i;
+        }
+        if (i % 16 == 0) { // Quadratic in the window
+            ASSERT_NEAR(ic[i], reference_ic(wx, wy), 1e-12) << i;
+        }
+    }
+}
+
+TEST(RollingPrecision, QuietPeriodAfterTrend) {
+    // The trend moves the window far from the anchor its deviations are stored against.
+    // The variance of the quiet period is small enough to expose the rounding errors of
+    // those deviations, but not small enough to look like a loss of significance.
+    Series x;
+    Series y;
+    for (int i = 0; i <= 1000; ++i) {
+        x.push_back(0.37 * i);
+        y.push_back(5.0 - 0.53 * i);
+    }
+    const double last_x = x.back();
+    const double last_y = y.back();
+    for (int i = 0; i < 40; ++i) {
+        x.push_back(last_x + (i % 2 == 0 ? 0.006 : 0.0));
+        y.push_back(last_y + (i % 3 == 0 ? 0.009 : 0.0));
+    }
+    for (const size_t window : {2U, 5U, 20U}) {
+        SCOPED_TRACE(window);
+        expect_rolling_matches_reference(x, y, window);
+        expect_rolling_matches_reference(y, x, window);
+    }
+}
+
+TEST(RollingPrecision, RoundingErrorsDoNotAccumulateOnLongPeriodicSeries) {
+    // The same rounding errors recur in every period, so they add up instead of averaging
+    // out. The first value keeps the anchor away from the mean without counting as drift.
+    constexpr size_t N = 100000;
+    constexpr size_t WINDOW = 3;
+    for (uint64_t seed = 0; seed < 12; ++seed) {
+        const Series pattern_x = random_series(6, 100 + seed);
+        const Series pattern_y = random_series(6, 200 + seed);
+        Series x(N);
+        Series y(N);
+        for (size_t i = 0; i < N; ++i) {
+            x[i] = pattern_x[i % 6];
+            y[i] = pattern_y[i % 6];
+        }
+        x[0] = 40.0;
+        y[0] = -40.0;
+        const auto ref = window_reference(window_ending_at(x, N - 1, WINDOW),
+                                          window_ending_at(y, N - 1, WINDOW));
+        const double std_dev = std::sqrt(ref.sxx / 2.0);
+        EXPECT_NEAR(rolling_std(x, WINDOW).back(), std_dev, 1e-10 * std_dev) << seed;
+        EXPECT_NEAR(rolling_correlation(x, y, WINDOW).back(),
+                    ref.sxy / std::sqrt(ref.sxx * ref.syy), 1e-10)
+            << seed;
+    }
+}
+
+/// Appends random segments until the series has n values. Every kind of series is meant
+/// to provoke a different loss of precision in incrementally updated moments.
+auto random_segments(const string& kind, size_t n, std::mt19937_64& rng) -> Series {
+    const auto uniform = [&rng](double lo, double hi) {
+        return std::uniform_real_distribution<double>{lo, hi}(rng);
+    };
+    const auto log_uniform = [&uniform](double lo, double hi) {
+        return std::pow(10.0, uniform(lo, hi));
+    };
+    std::normal_distribution<double> normal;
+
+    Series x;
+    double level = uniform(-100.0, 100.0);
+    while (x.size() < n) {
+        const double step = std::copysign(log_uniform(-3.0, 1.0), uniform(-1.0, 1.0));
+        const auto length = static_cast<size_t>(uniform(20.0, 700.0));
+        if (kind == "trend then quiet") {
+            const bool there_and_back = uniform(0.0, 1.0) < 0.5; // Ends close to its anchor
+            for (size_t i = 0; i < length; ++i) {
+                x.push_back(level += there_and_back && 2 * i > length ? -step : step);
+            }
+            const double noise = step * log_uniform(-2.5, 0.5);
+            for (size_t i = 0; i < 110; ++i) {
+                x.push_back(level + noise * normal(rng));
+            }
+        } else if (kind == "staircase") {
+            const double height = log_uniform(-1.0, 5.0);
+            const auto width = static_cast<size_t>(uniform(1.0, 40.0));
+            for (size_t i = 0; i < length; ++i) {
+                level += i % width == 0 ? height : 0.0;
+                x.push_back(level + 0.1 * static_cast<double>(i % width));
+            }
+        } else if (kind == "spike") {
+            for (size_t i = 0; i < length / 4; ++i) {
+                x.push_back(level + step * normal(rng));
+            }
+            x.push_back(std::copysign(log_uniform(1.0, 12.0), uniform(-1.0, 1.0)));
+        } else if (kind == "constant") {
+            for (size_t i = 0; i < length / 4; ++i) {
+                x.push_back(level + step * normal(rng));
+            }
+            x.insert(x.end(), 110, level);
+        } else if (kind == "nan") {
+            for (size_t i = 0; i < length / 2; ++i) {
+                x.push_back(level += step * normal(rng));
+            }
+            x.push_back(NAN_VALUE);
+        } else { // High level, low variance
+            x.push_back(1e8 + 0.01 * normal(rng));
+        }
+    }
+    x.resize(n);
+    return x;
+}
+
+TEST(RollingPrecision, RandomSeriesMatchDirectComputation) {
+    std::mt19937_64 rng{49};
+    for (const char* kind :
+         {"trend then quiet", "staircase", "spike", "constant", "nan", "high level"}) {
+        SCOPED_TRACE(kind);
+        for (int round = 0; round < 3; ++round) {
+            SCOPED_TRACE(round);
+            const Series x = random_segments(kind, 1500, rng);
+            const Series y = random_segments(kind, 1500, rng);
+            for (const size_t window : {1U, 2U, 5U, 20U, 100U}) {
+                SCOPED_TRACE(window);
+                expect_rolling_matches_reference(x, y, window);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Signals
 // ============================================================================
@@ -974,6 +1438,16 @@ TEST(SignalDecayTest, OnlyMatchedHorizonsAreReported) {
     EXPECT_EQ(fewer.horizons.size(), 1U);
     EXPECT_EQ(fewer.ic_by_horizon.size(), 1U);
     EXPECT_TRUE(analyze_signal_decay(signal, {}, horizons).horizons.empty());
+}
+
+TEST(SignalDecayTest, RowsOfDifferentLengthUseTheCommonPrefix) {
+    const Series signal{1, 2, 3, 4, 5};
+    const vector<Series> returns{{1, 2, 3}, {3, 2, 1, 0, -1, 99}, {2, 7}, {4}, {}};
+    const auto decay = analyze_signal_decay(signal, returns, vector<int>{1, 2, 3, 4, 5});
+    // A single pair has no rank correlation: undefined rather than "no predictive power"
+    expect_series(decay.ic_by_horizon, {1, -1, 1, NAN_VALUE, NAN_VALUE}, 1e-15);
+    EXPECT_EQ(decay.cumulative_return, (Series{14, 5, 16, 4, 0}));
+    EXPECT_EQ(decay.horizons.size(), 5U);
 }
 
 TEST(Autocorrelation, ScaleInvariantAndNanSafe) {
@@ -1141,6 +1615,26 @@ TEST(ReturnMetricsTest, TotalLossClampsCagr) {
         EXPECT_TRUE(std::isfinite(m.calmar_ratio));
         EXPECT_DOUBLE_EQ(m.calmar_ratio, -1.0 / m.max_drawdown);
         EXPECT_DOUBLE_EQ(calmar_ratio(returns), m.calmar_ratio);
+    }
+}
+
+TEST(ReturnMetricsTest, NothingCompoundsAfterATotalLoss) {
+    // Two losses beyond -100% must not multiply to a recovery
+    const Series returns{-1.5, -3.0};
+    const auto m = calculate_return_metrics(returns);
+    EXPECT_EQ(m.total_return, -1.5);
+    EXPECT_EQ(m.annualized_return, -1.0);
+    EXPECT_EQ(m.max_drawdown, 1.5);
+    EXPECT_DOUBLE_EQ(m.calmar_ratio, -1.0 / 1.5);
+    EXPECT_DOUBLE_EQ(calmar_ratio(returns), m.calmar_ratio);
+    EXPECT_EQ(max_drawdown(Series{-1.5, 3.0}), 1.5);
+    EXPECT_EQ(calculate_return_metrics(Series{-1.0, 0.5}).total_return, -1.0);
+
+    // Undefined returns still are
+    for (const double bad : {NAN_VALUE, INF}) {
+        EXPECT_TRUE(std::isnan(calculate_return_metrics(Series{-1.5, bad}).total_return)) << bad;
+        EXPECT_TRUE(std::isnan(calmar_ratio(Series{-1.5, bad, 0.1}))) << bad;
+        EXPECT_TRUE(std::isnan(max_drawdown(Series{-1.5, bad, 0.1}))) << bad;
     }
 }
 
