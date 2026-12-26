@@ -29,9 +29,21 @@ Builds USD SOFR curve using:
    simple average of daily rates, SR3 to the compounded rate
 3. OIS swaps (long end)
 
-`fixings` override QuantLib's global SOFR history during the call only. The
-previous history is restored on return, including after a failure, and so is the
-global evaluation date.
+`fixings` override QuantLib's global SOFR history during the call only. Date each by the
+business day the rate applies to, not by its publication on the next one. Fixings for
+`settle_date` or later are ignored, whether supplied or already stored in QuantLib: they are
+not published yet at settlement. The previous history is restored on return, including after
+a failure, and so is the global evaluation date.
+
+The bootstrap fails, rather than returning a distorted curve, when:
+- `settle_date`, a fixing date or a reference date is unset
+- a swap rate, a fixing, or the rate implied by a futures price (before or after
+  `convexity_adj`) is not between -10% and 50%. A missing price of 0.0 implies 100%
+- every rate in a contract's reference period is already known at settlement
+- a solved zero rate is outside the same range, which happens when a nearly expired contract
+  disagrees with its fixings
+
+A swap rate of exactly 0.0 is accepted as a real rate.
 
 The returned curve is fixed: it does not change with later evaluation dates or
 fixings. It ends at its last pillar and does not extrapolate. The exception is an
@@ -65,8 +77,8 @@ Supports all G10 currencies:
 | GBP | SONIA | T+0 |
 | JPY | TONAR | T+2 |
 | CHF | SARON | T+2 |
-| AUD | AONIA | T+2 |
-| CAD | CORRA | T+1 |
+| AUD | AONIA | T+1 |
+| CAD | CORRA | T+1 (unconfirmed) |
 | NZD | NZONIA | T+2 |
 | NOK | NOWA | T+2 |
 | SEK | SWESTR | T+2 |
@@ -74,7 +86,7 @@ Supports all G10 currencies:
 The index and settlement lag come from `get_convention(currency)`. `day_count` is
 the curve's own day count and takes precedence over `config.day_count`. `calendar`
 drives settlement, fixing and payment dates; pass `ql::Calendar()` for the
-currency's standard one.
+currency's standard one. Rates and stored fixings follow the same rules as for SOFR.
 
 ### Curve Configuration
 
@@ -121,13 +133,27 @@ Returns `FedProbabilityResult` with:
 
 An exact 25bp multiple puts all the probability on the lower bracket.
 
-A new target takes effect the day after the meeting. A meeting on the last day of
-the month therefore needs `next_month_futures_price`, the contract for the
-following month, and fails without it.
+A new target takes effect the day after the meeting, so the contract for the following
+month settles entirely at the new rate. When `next_month_futures_price` is supplied and at most
+10 days of the month are left after the meeting, it is the only price used. Otherwise the post-meeting rate is backed out of the meeting month's own
+contract, which multiplies any noise in the price by `days in month / days left`. For a
+meeting on the 30th, half a basis point becomes 15.5bp. A meeting on the last day of the month
+fails without the next month's price.
 
-The current target rate and the rate implied by the futures price used must be
-finite and between -10% and 50%. On failure both probabilities are 0 and
-`implied_rate_post` equals `current_target_rate`.
+The price can always be supplied. When the following month has a meeting too, its average mixes
+two decisions, but scheduled meetings are about six weeks apart. That case therefore only
+follows a meeting with more than 10 days left, where the meeting month's own contract is
+reliable and is used instead.
+
+A result also fails when:
+- a date is unset or the meeting is before `valuation_date`. A meeting on that day counts as
+  ahead
+- the current target rate, the rate implied by the price used, or the post-meeting rate is not
+  between -10% and 50%
+- the implied move is more than 5 percentage points
+
+On failure both probabilities are 0 and `implied_rate_post` equals `current_target_rate`.
+`implied_rate_from_ff_futures` applies the same range to a single price, and throws.
 
 ### Cumulative Probabilities
 
@@ -141,9 +167,10 @@ auto calculate_cumulative_fed_probabilities(
 ) -> CumulativeFedProbabilities;
 ```
 
-`next_month_futures_prices` is empty or parallel to `meetings`. Each meeting starts
-from the rate implied after the previous one. A meeting that fails leaves the rate
-path unchanged. The year-end totals cover meetings in the valuation date's calendar
+`next_month_futures_prices` is empty or parallel to `meetings`. A price for a month in which
+another of the `meetings` falls is never used. Each meeting starts from the rate implied after the previous one. A meeting that fails, including one before
+`valuation_date`, leaves the rate path and the totals unchanged, so `current_target_rate` must
+already reflect past meetings. The year-end totals cover meetings in the valuation date's calendar
 year; `implied_terminal_rate` covers all of them.
 
 ## Utilities

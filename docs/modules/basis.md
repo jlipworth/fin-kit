@@ -22,8 +22,9 @@ auto conversion_factor(double coupon, const ql::Date& maturity,
 CME conversion factor assuming 6% yield, semiannual compounding. Time to
 maturity runs from the first day of the delivery month and is rounded down to
 the month for TU and FV, or to the quarter for TY, TN, US and WN. Returns the
-unrounded factor (CME publishes four decimals), or 0.0 if the bond has matured
-by `delivery_date`.
+unrounded factor, or 0.0 if the bond has matured by `delivery_date`. CME publishes
+the factor to four decimals and invoices on that, so round it before computing an
+invoice; `analyze_basket` does.
 
 ### Basis Calculations
 
@@ -43,11 +44,17 @@ auto carry_cost(const Bond& bond, double repo_rate, const ql::Date& settle_date,
                 optional<double> accrued_at_delivery = std::nullopt) -> double;
 ```
 
-Accrued interest and interim coupons come from the bond's coupon schedule unless
-supplied. Coupons count when paid after settlement, up to and including delivery.
+Accrued interest and interim coupons come from the bond's coupon schedule. Only the
+interim coupons and the accrued at delivery can be supplied instead. Accrued at settlement
+never is: `Bond::accrued_interest` and `dirty_price` are ignored, because an unset or
+stale value would make the bond look cheap. Coupons count when paid after settlement, up
+to and including delivery.
+
+These functions throw `std::invalid_argument` on an unset date. `gross_basis` and
+`carry_cost` also throw on a price that is not positive and finite.
 
 **Implied repo** is the rate `r` (simple, ACT/360) at which cash-and-carry breaks
-even. The purchase price `P` is financed for `d` days, and each coupon `C_i` is
+even. The purchase price `P` (clean price plus accrued at settlement) is financed for `d` days, and each coupon `C_i` is
 reinvested at the same rate for the `d_i` days between its payment and delivery:
 
 ```
@@ -71,7 +78,8 @@ auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
 ```
 
 Analyzes all deliverable bonds for a futures contract:
-- Calculates gross basis, net basis (BNOC), implied repo for each bond
+- Calculates gross basis, net basis (BNOC), implied repo for each bond, using the
+  conversion factor rounded to four decimals
 - Ranks by net basis to determine CTD (cheapest-to-deliver)
 - Provides summary statistics (min/max/avg net basis)
 - Reports `hedge_ratio`, the futures contracts per $1M face of the cash bond:
@@ -82,9 +90,10 @@ Analyzes all deliverable bonds for a futures contract:
 Delivery is assumed on the first delivery day, or on `settle_date` if later.
 `repo_rate` drives carry and net basis, but not implied repo.
 
-Bonds that have matured by delivery, or whose clean or full price is not positive
-and finite, are listed in `skipped_cusips` and not ranked. If the futures price is
-not positive and finite, every bond is skipped and `ctd_cusip` is empty.
+Bonds that have matured by delivery, or whose clean price is not positive and finite,
+are listed in `skipped_cusips` and not ranked. If the futures price is not positive and
+finite, or the settlement or first delivery date is unset, every bond is skipped and
+`ctd_cusip` is empty.
 
 ## CIP Basis
 
@@ -110,9 +119,15 @@ Returns `CIPBasisResult` with:
 Each rate accrues on its own `day_count`, or on its currency's convention if that
 is empty.
 
+The `FXSwap` overload takes `forward_points` in pips of the pair as quoted (see
+`fx_pip_size` in [types.md](types.md)); for JPYUSD that is 0.000001. It assumes no FX
+bid/ask spread.
+
 Bid, ask and mid must all be populated. A result is invalid when:
 - any spot, forward or rate field is NaN or infinite
-- an FX quote is not positive, or any quote is crossed (bid > ask)
+- an FX quote is not positive, or any quote does not have bid <= mid <= ask. A mid
+  without its bid and ask is therefore rejected
+- the spot or forward date is unset
 - the tenor is not positive, or `1 + r x t <= 0` for a base rate
 - `forward.base`/`forward.quote` differ from the spot's, or `rate_base.currency`/
   `rate_quote.currency` differ from the pair's
@@ -130,7 +145,8 @@ auto analyze_g10_basis(const ql::Date& as_of, const string& tenor,
 Analyzes CIP basis across the nine G10/USD pairs (EUR, GBP, JPY, CHF, AUD, CAD,
 NZD, NOK and SEK), identifying richest/cheapest pairs and calculating dispersion.
 Every pair is quoted as USD per unit of the other currency, including JPY. Pairs
-with missing or invalid quotes are left out.
+with missing or invalid quotes are left out. The forwards, rates and `usd_rate` must all
+carry the requested `tenor`; if `usd_rate` does not, the snapshot is empty.
 
 ### Cross-Currency Funding
 

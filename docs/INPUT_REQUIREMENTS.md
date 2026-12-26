@@ -9,6 +9,20 @@ These define what must be available from the database or market data feeds.
 - **CIP Basis**: [Du, Tepper, Verdelhan (2018) "Deviations from Covered Interest Rate Parity"](https://onlinelibrary.wiley.com/doi/abs/10.1111/jofi.12620); [IMF Working Paper](https://www.imf.org/-/media/Files/Publications/WP/2019/wp1914.ashx)
 - **SOFR Curves**: [ARRC User's Guide to SOFR](https://www.newyorkfed.org/medialibrary/Microsites/arrc/files/2021/users-guide-to-sofr2021-update.pdf); [QuantLib Guide](https://www.quantlibguide.com/Curve%20bootstrapping.html)
 
+## Missing Data
+
+Structs default to 0.0 and unset dates, so a field that was never filled looks like data.
+Every calculation applies the same rules, and either throws, sets `success` or `is_valid` to
+false, or lists the bond in `skipped_cusips`:
+
+- Dates used in a calculation must be set
+- Prices must be finite and above zero
+- Quotes need all three of bid, mid and ask, with bid <= mid <= ask
+- Curve and futures-implied rates must be decimals between -10% and 50%
+
+**Limitation:** a rate of exactly 0.0 (with bid and ask also 0.0) and forward points of 0.0 are
+valid market values, so a missing one cannot be detected. Filter these before the calculation.
+
 ---
 
 ## 1. Bond Basis Analysis (`finkit::analysis`)
@@ -24,6 +38,7 @@ require a bootstrapped yield curve. The core calculation is a financing arbitrag
 Buy bond + Sell futures + Repo finance = Basis trade
 
 Implied_Repo = [(Futures_Invoice / Cash_Full_Price) - 1] × (360 / days_to_delivery)
+               (no coupon before delivery; general form below)
 
 Trade PnL = Implied_Repo - Actual_Repo_Rate
 ```
@@ -36,11 +51,16 @@ If implied repo < actual repo → sell basis (short bond, long futures)
 Gross_Basis = Cash_Price - (Futures_Price × Conversion_Factor)
 Net_Basis = Gross_Basis - Carry
 Carry = (Coupon_Income - Financing_Cost) to delivery
-Implied_Repo = [(Invoice_Price / Purchase_Price) - 1] × (360 / days)
+Implied_Repo = (Invoice_Price + ΣCᵢ - Purchase_Price)
+               / (Purchase_Price × days/360 - Σ(Cᵢ × daysᵢ/360))
 
-Invoice_Price = Futures_Price × CF + Accrued_at_Delivery
-Purchase_Price = Clean_Price + Accrued_at_Settlement + Financing
+Invoice_Price = Futures_Price × CF + Accrued_at_Delivery   (CF to four decimals)
+Purchase_Price = Clean_Price + Accrued_at_Settlement
+Coupon_Income = Accrued_at_Delivery - Accrued_at_Settlement + Σ(Cᵢ × (1 + repo × daysᵢ/360))
 ```
+`Cᵢ` are the coupons paid after settlement up to delivery, and `daysᵢ` the days from each
+payment to delivery. Financing is not part of the purchase price: it is what implied repo solves
+for.
 
 ### Required Inputs
 
@@ -51,11 +71,11 @@ Purchase_Price = Clean_Price + Accrued_at_Settlement + Financing
 | `isin` | string | 12-character ISIN (optional) | Reference data |
 | `coupon` | double | Annual coupon rate (e.g., 0.04375 for 4.375%) | Reference data |
 | `maturity_date` | date | Bond maturity date | Reference data |
-| `issue_date` | date | Original issue date | Reference data |
-| `first_coupon_date` | date | First coupon payment date | Reference data |
+| `issue_date` | date | Dated date, from which interest accrues (not a Monday issue date after a weekend) | Reference data |
+| `first_coupon_date` | date | First coupon date; one moved to the next business day is read as the regular date | Reference data |
 | `clean_price` | double | Quoted price (excludes accrued) | Market data |
-| `dirty_price` | double | Full price (includes accrued) | Calculated |
-| `accrued_interest` | double | Accrued interest per 100 face | Calculated |
+| `dirty_price` | double | Full price (includes accrued). Not used as an input | Calculated |
+| `accrued_interest` | double | Accrued interest per 100 face. Not used as an input: derived from the schedule | Calculated |
 | `yield_to_maturity` | double | YTM at current price | Calculated |
 | `modified_duration` | double | Interest rate sensitivity | Calculated |
 | `convexity` | double | Second-order rate sensitivity | Calculated |
@@ -82,15 +102,17 @@ Purchase_Price = Clean_Price + Accrued_at_Settlement + Financing
 | `first_delivery_date` | date | Delivery month start | From futures |
 | `assumed_yield` | double | Always 6% for CME | Convention |
 
-**CME CF Formula** (rounded to nearest quarter):
+**CME CF Formula** (result published to four decimals):
 ```
-CF = (1/1.03^z) × [c/2 × (1 + (1 - 1.03^(-2n))/0.03) + 1.03^(-2n)] - c/2 × (6 - v)/6
+CF = 1.03^(-v/6) × [c/2 + C + D] - c/2 × (6 - v)/6
 
 where:
-  z = months to maturity / 12 (rounded down to quarter)
-  n = whole years in z
-  v = months in excess of whole years (after rounding)
   c = annual coupon rate
+  n = whole years to maturity, from the first day of the delivery month
+  z = remaining months, rounded down to a quarter (TY, TN, US, WN) or a month (TU, FV)
+  v = z if z < 7, otherwise z - 6
+  C = 1.03^(-2n) if z < 7, otherwise 1.03^(-2n-1)
+  D = (c / 0.06) × (1 - C)
 ```
 
 #### 1.4 Repo/Financing Data (Critical for Basis)
@@ -154,11 +176,11 @@ Identify relative value and potential arbitrage opportunities.
 
 ### Formula
 ```
-CIP Condition: F/S = (1 + r_quote × t) / (1 + r_base × t)
+CIP Condition: F/S = (1 + r_quote × t_quote) / (1 + r_base × t_base)
 
-Theoretical Forward: F_theo = S × (1 + r_quote × t) / (1 + r_base × t)
+Theoretical Forward: F_theo = S × (1 + r_quote × t_quote) / (1 + r_base × t_base)
 
-CIP Basis (bps): basis = [(F/S - 1)/t - (r_quote - r_base)] × 10000
+CIP Basis (bps): basis = {[(F/S) × (1 + r_base × t_base) - 1] / t_quote - r_quote} × 10000
 
 Cross-Currency Basis: The spread added to one leg of an xccy swap
 ```
@@ -173,7 +195,7 @@ Cross-Currency Basis: The spread added to one leg of an xccy swap
 | `spot_mid` | double | Mid-market spot rate | Market data |
 | `spot_bid` | double | Bid price | Market data |
 | `spot_ask` | double | Ask price | Market data |
-| `spot_date` | date | Spot settlement date (typically T+2) | Convention |
+| `spot_date` | date | Spot settlement date (typically T+2). Required | Convention |
 | `as_of_timestamp` | timestamp | Quote timestamp | Market data |
 
 #### 2.2 FX Forward/Swap Data
@@ -182,12 +204,17 @@ Cross-Currency Basis: The spread added to one leg of an xccy swap
 | `base_ccy` | enum | Base currency | - |
 | `quote_ccy` | enum | Quote currency | - |
 | `tenor` | string | Forward tenor (ON, TN, SN, 1W, 1M, 3M, 6M, 1Y...) | - |
-| `forward_points_mid` | double | Forward points (pips) | Market data |
+| `forward_points_mid` | double | Forward points in pips, also for `FXSwap::forward_points` | Market data |
 | `forward_points_bid` | double | Bid forward points | Market data |
 | `forward_points_ask` | double | Ask forward points | Market data |
 | `outright_mid` | double | Outright forward rate | Calculated |
 | `value_date` | date | Forward settlement date | Calculated |
 | `spot_reference` | double | Spot rate used for points | Market data |
+
+`FXForward` calculations read the outright bid, mid and ask, not the points. For an `FXSwap`
+the forward is `spot_rate + forward_points × pip`, with the pip of the pair as quoted. G10 pairs
+are quoted as USD per unit of the other currency, so for JPY it is 0.000001, not 0.01.
+Market USDJPY points cannot be used directly: invert the USDJPY outright instead.
 
 #### 2.3 Interest Rate Data (Both Currencies)
 | Field | Type | Description | Source |
@@ -224,22 +251,22 @@ Cross-Currency Basis: The spread added to one leg of an xccy swap
 | `holiday_calendars` | list | Relevant holiday calendars | Reference |
 | `day_count_fx` | enum | Day count for FX (ACT/360 typical) | Convention |
 | `quote_convention` | enum | Direct vs indirect quote | Convention |
-| `pip_size` | double | Size of one pip (0.0001 or 0.01 for JPY) | Convention |
+| `pip_size` | double | Size of one pip (0.0001; 0.01 for USDJPY; 0.000001 for JPYUSD) | Convention |
 
 ### Currency-Specific Conventions
 
-| Currency | OIS Index | Day Count | Spot Lag | Notes |
-|----------|-----------|-----------|----------|-------|
-| USD | SOFR | ACT/360 | T+2 | - |
-| EUR | ESTR | ACT/360 | T+2 | Was EONIA |
-| GBP | SONIA | ACT/365 | T+2 | - |
-| JPY | TONAR | ACT/365 | T+2 | Pip = 0.01 |
-| CHF | SARON | ACT/360 | T+2 | - |
-| AUD | AONIA | ACT/365 | T+2 | - |
-| CAD | CORRA | ACT/365 | T+1 | Note: T+1 |
-| NZD | OCR | ACT/365 | T+2 | - |
-| NOK | NOWA | ACT/360 | T+2 | - |
-| SEK | SWESTR | ACT/360 | T+2 | - |
+| Currency | OIS Index | Day Count | FX Spot Lag | OIS Start Lag | Notes |
+|----------|-----------|-----------|-------------|---------------|-------|
+| USD | SOFR | ACT/360 | T+2 | T+2 | - |
+| EUR | ESTR | ACT/360 | T+2 | T+2 | Was EONIA |
+| GBP | SONIA | ACT/365 | T+2 | T+0 | - |
+| JPY | TONAR | ACT/365 | T+2 | T+2 | Pip = 0.01 as USDJPY, 0.000001 as JPYUSD |
+| CHF | SARON | ACT/360 | T+2 | T+2 | - |
+| AUD | AONIA | ACT/365 | T+2 | T+1 | AFMA conventions, June 2025 |
+| CAD | CORRA | ACT/365 | T+1 | T+1 | OIS lag unconfirmed: sources give T+0, T+1 and T+2 |
+| NZD | OCR | ACT/365 | T+2 | T+2 | - |
+| NOK | NOWA | ACT/365 | T+2 | T+2 | - |
+| SEK | SWESTR | ACT/360 | T+2 | T+2 | - |
 
 ### Outputs
 - Theoretical forward rate
@@ -267,11 +294,11 @@ Iterative bootstrap: Each instrument adds a node, solving for the discount facto
 #### 3.1 SOFR Overnight Fixing
 | Field | Type | Description | Source |
 |-------|------|-------------|--------|
-| `fixing_date` | date | Publication date | NY Fed |
+| `fixing_date` | date | Business day the rate applies to: the NY Fed's "effective date", not the publication date one business day later | NY Fed |
 | `rate` | double | Overnight SOFR rate | NY Fed |
-| `effective_date` | date | Rate effective date | Calculated |
 
-**Note**: Need historical fixings for pricing swaps in their accrual period.
+**Note**: Historical fixings are needed for contracts already in their reference period. Those for
+the settlement date or later are ignored, since they are not published yet.
 
 #### 3.2 SOFR Futures (Short End: 0-2Y)
 | Field | Type | Description | Source |
@@ -316,6 +343,10 @@ Iterative bootstrap: Each instrument adds a node, solving for the discount facto
 | `meeting_date` | date | FOMC announcement date | Fed calendar |
 | `is_press_conference` | bool | Has press conference | Fed calendar |
 | `market_implied_move` | double | Implied rate change (from fed funds futures) | Calculated |
+
+Past meetings are reported as failed and do not move the rate path. For a meeting late in the
+month, also supply the Fed Funds price for the following month: the meeting month's own contract
+has few days left at the new rate.
 
 **Purpose**: FOMC meetings create discontinuities in the short-end curve. Between meetings, overnight rate is relatively stable.
 

@@ -24,6 +24,7 @@ If the implied repo rate exceeds actual repo rates, there is an arbitrage opport
 Implied_Repo = [(Invoice_Price / Purchase_Price) - 1] x (360 / days_to_delivery)
 ```
 
+(With no coupon paid before delivery; see [below](#implied-repo-rate) for the general form.)
 This is the return you'd earn by buying the bond, financing it via repo, and delivering into futures.
 
 ## Gross Basis vs Net Basis
@@ -40,12 +41,14 @@ Quoted in **32nds** (Treasury convention). A gross basis of 0.50 means the cash 
 
 ### Net Basis (BNOC)
 
-Gross basis minus the cost of carry to delivery:
+Gross basis minus the carry to delivery:
 
 ```
 Net_Basis = Gross_Basis - Carry
-Carry = Financing_Cost - Coupon_Income
+Carry = Coupon_Income - Financing_Cost
 ```
+
+Coupon income is the accrued interest gained plus any coupons paid before delivery. Carry is positive when the bond earns more than it costs to finance.
 
 Net basis isolates the "pure" pricing difference after accounting for time value.
 
@@ -58,16 +61,21 @@ Treasury futures allow delivery of any bond in a specified maturity range. The *
 CME calculates conversion factors assuming a **6% yield** with semiannual compounding:
 
 ```
-CF = a^(v/6) x [c/2 x (1 + geometric_sum) + a^(2n)] - c/2 x (6-v)/6
+CF = a^(v/6) x [c/2 + C + D] - c/2 x (6-v)/6
 
 where:
   a = 1/1.03 (semiannual discount factor at 6%)
   c = annual coupon rate
   n = whole years to maturity
-  v = months in excess of whole years
+  z = months in excess of whole years, rounded down to a quarter (to a month for TU and FV)
+  v = z if z < 7, otherwise z - 6
+  C = a^(2n) if z < 7, otherwise a^(2n+1)
+  D = (c / 0.06) x (1 - C)
 ```
 
-In fin-kit, this is implemented in `finkit::analysis::conversion_factor()`.
+In fin-kit, this is implemented in `finkit::basis::conversion_factor()`, which returns the
+unrounded value. CME publishes the factor to **four decimals** and the invoice uses that, so
+`analyze_basket()` rounds it.
 
 ## CTD Determination
 
@@ -84,9 +92,9 @@ Equivalently, the CTD has the **highest implied repo rate**.
 ### Why CTD Changes
 
 The CTD can switch based on:
-- **Yield levels**: Low yields favor low-coupon bonds; high yields favor high-coupon bonds
+- **Yield levels**: Yields below 6% favor short-duration (high-coupon) bonds; yields above 6% favor long-duration (low-coupon) bonds
 - **Curve shape**: Steep curves favor longer maturities
-- **Repo specials**: Bonds trading "on special" have lower carry, affecting net basis
+- **Repo specials**: Bonds trading "on special" are cheaper to finance, so they have higher carry and a lower net basis
 
 ## Implied Repo Rate
 
@@ -96,8 +104,15 @@ The implied repo rate is the financing return embedded in the basis:
 Invoice_Price = Futures_Price x CF + Accrued_at_Delivery
 Purchase_Price = Clean_Price + Accrued_at_Settlement
 
-Implied_Repo = [(Invoice / Purchase) - 1] x (360 / days)
+Implied_Repo = (Invoice + Coupons - Purchase) / (Purchase x days/360 - sum(C_i x days_i/360))
 ```
+
+`Coupons` is the sum of the coupons `C_i` paid between settlement and delivery, each reinvested
+for the `days_i` left until delivery. Without any, this is `[(Invoice / Purchase) - 1] x (360 / days)`.
+Leaving out a coupon understates implied repo by roughly the coupon over the holding period.
+
+Both accrued amounts come from the bond's coupon schedule. The `accrued_interest` and
+`dirty_price` fields are not used, since a missing or stale value would look like a cheap bond.
 
 **Trading signal**:
 - `Implied_Repo > Actual_Repo` -> Buy basis (long bond, short futures)
@@ -111,7 +126,7 @@ The `finkit::analysis` and `finkit::basis` modules provide:
 
 ```cpp
 // Calculate conversion factor
-auto cf = conversion_factor(coupon, maturity, delivery_date);
+auto cf = conversion_factor(coupon, maturity, delivery_date);  // Unrounded
 
 // Calculate gross basis
 auto gross = gross_basis(bond, futures, cf);
@@ -160,12 +175,12 @@ See [INPUT_REQUIREMENTS.md](../INPUT_REQUIREMENTS.md) Section 1.4 for the repo d
 ```
 Scenario: TY (10-year) futures, bond A is CTD
 
-Bond A: Clean price 98.50, CF = 0.9234
+Bond A: Clean price 98.50, CF = 0.9222
 Futures: 106.75
 GC repo: 5.25%
 
-Gross basis = 98.50 - (106.75 x 0.9234) = 0.0355
-Implied repo = 5.45%
+Gross basis = 98.50 - (106.75 x 0.9222) = 0.0552 (1.8/32)
+Implied repo = 5.45% (illustrative)
 
 Trade: Buy bond, sell futures
 P&L = (Implied_Repo - Actual_Repo) x Notional x Days/360

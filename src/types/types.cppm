@@ -2,6 +2,7 @@ module;
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -31,8 +32,58 @@ namespace ql = QuantLib;
 using Timestamp = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>;
 
 // ============================================================================
+// Input Validation
+//
+// One rule per kind of input, shared by every calculation module. Market data structs
+// default to 0.0 prices and null dates, which must be reported rather than priced.
+// Fields for which the default is also a real value (a 0% rate, a flat forward) cannot
+// be told apart from missing ones.
+// ============================================================================
+
+/// Throws std::invalid_argument naming `what` if the date is unset
+void require_date(const ql::Date& date, std::string_view what) {
+    if (date == ql::Date()) {
+        throw std::invalid_argument(string(what) + " is not set");
+    }
+}
+
+/// Finite and above zero. There is no upper bound or minimum: deeply discounted bonds and
+/// high premiums are real prices.
+[[nodiscard]] auto is_valid_price(double price) -> bool {
+    return std::isfinite(price) && price > 0.0;
+}
+
+/// Throws std::invalid_argument naming `what` unless `is_valid_price(price)`
+void require_price(double price, std::string_view what) {
+    if (!is_valid_price(price)) {
+        throw std::invalid_argument(string(what) + " must be a positive finite price, got " +
+                                    std::to_string(price));
+    }
+}
+
+/// Decimal rate between -10% and 50%. Wide enough for negative-rate regimes and for rates
+/// well above the 20% peak of the early 1980s, but not for a missing futures price (0.0 implies
+/// 100%), a rate passed as a price or a percentage passed as a decimal. False for NaN.
+[[nodiscard]] auto is_plausible_rate(double rate) -> bool {
+    return rate >= -0.10 && rate <= 0.50;
+}
+
+/// Throws std::invalid_argument naming `what` unless `is_plausible_rate(rate)`
+void require_rate(double rate, std::string_view what) {
+    if (!is_plausible_rate(rate)) {
+        throw std::invalid_argument(string(what) + " must be a decimal between -10% and 50%, got " +
+                                    std::to_string(rate));
+    }
+}
+
+/// Finite with bid <= mid <= ask, so a mid without its bid and ask (both 0.0) is rejected
+[[nodiscard]] auto is_ordered_quote(double bid, double mid, double ask) -> bool {
+    return std::isfinite(bid) && std::isfinite(ask) && bid <= mid && mid <= ask;
+}
+
+// ============================================================================
 // Currency and Index Types
-// See: docs/reference/conventions.md
+// See: docs/modules/types.md
 // ============================================================================
 
 enum class Currency { USD, EUR, GBP, JPY, CHF, AUD, CAD, NZD, NOK, SEK };
@@ -91,8 +142,8 @@ struct CurrencyConvention {
     OvernightIndex ois_index{OvernightIndex::SOFR};
     ql::DayCounter day_count;   // Overnight index / OIS day count
     int spot_lag{2};            // FX spot lag: T+1 for CAD, T+2 for others
-    double pip_size{0.0001};    // 0.0001 for most, 0.01 for JPY
-    int ois_settlement_days{2}; // OIS effective-date lag: 0 for GBP, 1 for CAD, 2 for others
+    double pip_size{0.0001};    // As the quote currency: 0.01 for JPY; see fx_pip_size()
+    int ois_settlement_days{2}; // OIS effective-date lag: 0 GBP, 1 AUD and CAD, 2 others
     ql::Calendar calendar;      // Overnight index fixing calendar
 };
 
@@ -119,7 +170,11 @@ struct CurrencyConvention {
             make(Currency::GBP, OvernightIndex::SONIA, 2, 0.0001, 0),
             make(Currency::JPY, OvernightIndex::TONAR, 2, 0.01, 2),
             make(Currency::CHF, OvernightIndex::SARON, 2, 0.0001, 2),
-            make(Currency::AUD, OvernightIndex::AONIA, 2, 0.0001, 2),
+            // AFMA Interest Rate Derivative Conventions (June 2025), 5.2: "The Start Date for
+            // Domestic Swaps is the next business day after dealing"
+            make(Currency::AUD, OvernightIndex::AONIA, 2, 0.0001, 1),
+            // The CORRA OIS lag is unconfirmed: T+1 follows QuantLib, but published broker
+            // terms say T+0 and Bank of Canada working group terms T+2
             make(Currency::CAD, OvernightIndex::CORRA, 1, 0.0001, 1),
             make(Currency::NZD, OvernightIndex::NZONIA, 2, 0.0001, 2),
             make(Currency::NOK, OvernightIndex::NOWA, 2, 0.0001, 2),
@@ -133,6 +188,19 @@ struct CurrencyConvention {
     return conventions[index];
 }
 
+/// Size of one pip of `base``quote`, in units of `quote` per unit of `base`.
+///
+/// 0.0001 for most pairs and 0.01 when JPY is the quote currency. With JPY as the base, as in
+/// `g10_pairs()`, one yen is worth so little that the pip is 0.000001 (0.0001 USD per 100
+/// yen), the unit of the CME yen future, whose tick is half of it. USDJPY points are not
+/// JPYUSD points in another unit: invert the outright rates instead of rescaling them.
+[[nodiscard]] auto fx_pip_size(Currency base, Currency quote) -> double {
+    if (base == Currency::JPY && quote != Currency::JPY) {
+        return 0.000001;
+    }
+    return get_convention(quote).pip_size;
+}
+
 // ============================================================================
 // QuantLib Helpers
 // ============================================================================
@@ -141,6 +209,7 @@ struct CurrencyConvention {
 /// the previous one on exit, including when an exception unwinds. If an observer rejects
 /// the new date, the constructor restores the previous one before rethrowing.
 ///
+/// Throws std::invalid_argument for an unset `target`, which QuantLib would read as today.
 /// A previously unset (floating "today") date is restored as unset instead of
 /// being pinned. The setting is process-wide, so concurrent pricing still needs
 /// external synchronization.
@@ -148,6 +217,7 @@ class ScopedEvaluationDate {
 public:
     explicit ScopedEvaluationDate(const ql::Date& target)
         : previous_(ql::Settings::instance().evaluationDate().value()) {
+        require_date(target, "Settlement or valuation date");
         // Writing notifies every live QuantLib observer, so skip no-op writes
         if (previous_ == target) {
             return;
@@ -183,6 +253,95 @@ private:
     ql::Date previous_;
 };
 
+/// Limits an index's stored fixings to those before `cutoff` for the current scope and
+/// restores the full history on exit, including when an exception unwinds.
+///
+/// Overnight rates are published after the day they apply to, so a fixing for the pricing
+/// date or later is look-ahead, but QuantLib uses one whenever it is stored. `overrides`
+/// are merged over the stored fixings; those on or after `cutoff` are ignored. Throws
+/// std::invalid_argument if an override is not on a fixing date of the index.
+///
+/// QuantLib keeps fixings in a process-wide store shared by every instance of the index,
+/// so concurrent pricing still needs external synchronization.
+class ScopedIndexFixings {
+public:
+    ScopedIndexFixings(const ql::Index& index, const ql::Date& cutoff,
+                       const map<ql::Date, double>& overrides = {})
+        : name_(index.name()) {
+        // Replacing the history notifies every observer of the index, so skip no-op writes
+        const auto& stored = index.timeSeries();
+        const bool hides_fixings = !stored.empty() && stored.lastDate() >= cutoff;
+        const bool has_overrides = !overrides.empty() && overrides.begin()->first < cutoff;
+        if (!hides_fixings && !has_overrides) {
+            return;
+        }
+
+        ql::TimeSeries<ql::Real> known;
+        for (const auto& [date, rate] : stored) {
+            if (date < cutoff) {
+                known[date] = rate;
+            }
+        }
+        for (const auto& [date, rate] : overrides) {
+            if (date >= cutoff) {
+                break;
+            }
+            if (!index.isValidFixingDate(date)) {
+                throw std::invalid_argument(name_ + " has no fixing on a non-business day");
+            }
+            known[date] = rate;
+        }
+        history_ = stored;
+        try {
+            replace_history(std::move(known));
+        } catch (...) {
+            // The destructor of a partially constructed guard never runs
+            restore();
+            throw;
+        }
+    }
+
+    ~ScopedIndexFixings() { restore(); }
+
+    ScopedIndexFixings(const ScopedIndexFixings&) = delete;
+    auto operator=(const ScopedIndexFixings&) -> ScopedIndexFixings& = delete;
+    ScopedIndexFixings(ScopedIndexFixings&&) = delete;
+    auto operator=(ScopedIndexFixings&&) -> ScopedIndexFixings& = delete;
+
+private:
+    /// setHistory() notifies observers before it writes. Defer that, so they see the new
+    /// fixings and one that throws cannot prevent the write.
+    void replace_history(ql::TimeSeries<ql::Real> history) const {
+        auto& updates = ql::ObservableSettings::instance();
+        const bool defer = updates.updatesEnabled();
+        if (defer) {
+            updates.disableUpdates(true);
+        }
+        QL_DEPRECATED_DISABLE_WARNING // Index offers no exact replacement
+        ql::IndexManager::instance()
+            .setHistory(name_, std::move(history));
+        QL_DEPRECATED_ENABLE_WARNING
+        if (defer) {
+            updates.enableUpdates();
+        }
+    }
+
+    void restore() noexcept {
+        if (!history_) {
+            return;
+        }
+        try {
+            replace_history(std::move(*history_));
+        } catch (...) { // NOLINT(bugprone-empty-catch)
+            // Only the deferred notification can fail, after the fixings are restored
+        }
+        history_.reset();
+    }
+
+    string name_;
+    optional<ql::TimeSeries<ql::Real>> history_; // Set only while the store is modified
+};
+
 /// Build a semiannual ACT/ACT Treasury note/bond (100 face, unadjusted dates).
 ///
 /// Coupon dates roll backward from maturity, sticking to month-end when the
@@ -191,6 +350,8 @@ private:
 /// `first_coupon_date` is honored when it lies between issue and maturity, which
 /// is what distinguishes a long first coupon from a short one. It is ignored without an
 /// `issue_date`, since the synthesized accrual start is always a regular coupon date.
+/// A payment date moved off a weekend or holiday is read as the regular coupon date it pays:
+/// Treasuries accrue between unadjusted dates.
 /// Throws if the bond has matured by `as_of`, or if neither `issue_date` nor `as_of` is
 /// set.
 [[nodiscard]] auto make_treasury_bond(double coupon, const ql::Date& maturity,
@@ -221,12 +382,24 @@ private:
         } while (effective > as_of);
     }
 
-    const bool has_first_coupon = issue_date != unset && first_coupon_date != unset &&
-                                  first_coupon_date > issue_date && first_coupon_date < maturity;
+    ql::Date first_coupon = first_coupon_date;
+    if (issue_date != unset && first_coupon != unset && first_coupon < maturity) {
+        ql::Date regular = maturity;
+        for (int months = 6; regular > first_coupon; months += 6) {
+            regular = calendar.advance(maturity, -months, ql::Months, ql::Unadjusted, end_of_month);
+        }
+        // Coupons are paid over Fedwire
+        const ql::Calendar payments = ql::UnitedStates(ql::UnitedStates::FederalReserve);
+        if (payments.adjust(regular, ql::Following) == first_coupon) {
+            first_coupon = regular;
+        }
+    }
+    const bool has_first_coupon = issue_date != unset && first_coupon != unset &&
+                                  first_coupon > issue_date && first_coupon < maturity;
 
     ql::Schedule schedule(effective, maturity, ql::Period(ql::Semiannual), calendar, ql::Unadjusted,
                           ql::Unadjusted, ql::DateGeneration::Backward, end_of_month,
-                          has_first_coupon ? first_coupon_date : unset);
+                          has_first_coupon ? first_coupon : unset);
 
     return ql::FixedRateBond(0, 100.0, schedule, vector<double>{coupon},
                              ql::ActualActual(ql::ActualActual::Bond), ql::Unadjusted, 100.0);
@@ -335,9 +508,10 @@ struct FXSwap {
     Currency base{Currency::USD};
     Currency quote{Currency::USD};
     double spot_rate{0.0};
-    double forward_points{0.0};
-    ql::Date near_date; // Near leg (typically spot)
-    ql::Date far_date;  // Far leg
+    double forward_points{0.0}; // In pips, as in FXForward; see fx_pip_size()
+    ql::Date near_date;         // Near leg (typically spot)
+    ql::Date far_date;          // Far leg
+    string tenor;               // As in FXForward, e.g. "3M"
 };
 
 // ============================================================================
@@ -371,8 +545,10 @@ struct XCCYBasisSwap {
 // ============================================================================
 
 struct SOFRFixing {
-    ql::Date fixing_date; // Publication date
-    double rate{0.0};     // Overnight rate (e.g., 0.053 for 5.3%)
+    // Business day the rate applies to (the NY Fed's "effective date"), not the next
+    // business day, on which it is published
+    ql::Date fixing_date;
+    double rate{0.0}; // Overnight rate (e.g., 0.053 for 5.3%)
 };
 
 enum class SOFRFuturesType { SR1, SR3 };
@@ -439,8 +615,8 @@ struct Bond {
     // Static data (from reference)
     double coupon{0.0};         // Annual coupon rate (e.g., 0.04375)
     ql::Date maturity;          // Maturity date
-    ql::Date issue_date;        // Original issue date
-    ql::Date first_coupon_date; // First coupon payment date
+    ql::Date issue_date;        // Dated date: when interest starts to accrue
+    ql::Date first_coupon_date; // First coupon date, nominal or moved to a business day
 
     // Market data (point-in-time)
     double clean_price{0.0};      // Quoted price (excludes accrued)
@@ -513,7 +689,7 @@ struct BasisResult {
     string cusip;
     string futures_code;
 
-    // Conversion factor (CME 6% yield assumption)
+    // Conversion factor (CME 6% yield assumption), to four decimals as published
     double conversion_factor{0.0};
 
     // Basis measures (in 32nds for standard quoting)

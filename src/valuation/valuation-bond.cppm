@@ -134,9 +134,7 @@ void fill_yield_metrics(BondValuation& result, const ql::FixedRateBond& ql_bond)
 [[nodiscard]] auto value_from_price(const string& cusip, const ql::FixedRateBond& ql_bond,
                                     double clean_price,
                                     const ql::Date& settlement_date) -> BondValuation {
-    if (!(clean_price > 0.0 && std::isfinite(clean_price))) {
-        throw std::invalid_argument("Bond has no positive finite market price");
-    }
+    finkit::types::require_price(clean_price, "Bond clean price");
     BondValuation result;
     result.cusip = cusip;
     result.settlement_date = settlement_date;
@@ -176,6 +174,8 @@ void fill_yield_metrics(BondValuation& result, const ql::FixedRateBond& ql_bond)
 [[nodiscard]] auto z_spread(double clean_price, const ql::FixedRateBond& ql_bond,
                             const ql::Handle<ql::YieldTermStructure>& discount_curve,
                             const ql::Date& settlement_date) -> double {
+    // The solver would answer a missing price with a spread of over 1000%
+    finkit::types::require_price(clean_price, "Bond clean price");
     return 10000.0 * ql::BondFunctions::zSpread(ql_bond, clean_quote(clean_price),
                                                 discount_curve.currentLink(), yield_day_counter(),
                                                 ql::Compounded, ql::Semiannual, settlement_date);
@@ -235,7 +235,8 @@ export namespace finkit::valuation {
 /// @param discount_curve Risk-free curve
 /// @param settlement_date Settlement date
 /// @return Z-spread in basis points
-/// @throws std::exception if the spread cannot be solved
+/// @throws std::exception if the clean price is not positive and finite, the settlement date
+///         is unset, or the spread cannot be solved
 [[nodiscard]] auto calculate_z_spread(const Bond& bond,
                                       const ql::Handle<ql::YieldTermStructure>& discount_curve,
                                       const ql::Date& settlement_date) -> double {
@@ -256,8 +257,8 @@ export namespace finkit::valuation {
 /// @param settlement_date Settlement date
 /// @param horizon_days Horizon in days
 /// @return Expected carry in price points
-/// @throws std::exception if the price is unusable, or the horizon is negative or reaches
-///         maturity
+/// @throws std::exception if the price is unusable, the settlement date is unset, or the
+///         horizon is negative or reaches maturity
 [[nodiscard]] auto calculate_carry(const Bond& bond, double repo_rate,
                                    const ql::Date& settlement_date, int horizon_days) -> double {
     const finkit::types::ScopedEvaluationDate evaluation_date(settlement_date);
@@ -317,14 +318,18 @@ export namespace finkit::valuation {
 /// @param settlement_date Settlement date
 /// @param repo_rate Repo rate for carry calculation
 /// @return Vector of BondRelativeValue sorted by attractiveness. Bonds that could not be
-///         analyzed come last with `success == false` and rank 0.
+///         analyzed come last with `success == false` and rank 0. That is every bond if the
+///         settlement date is unset.
 [[nodiscard]] auto rank_bonds(span<const Bond> bonds,
                               const ql::Handle<ql::YieldTermStructure>& discount_curve,
                               const ql::Date& settlement_date,
                               double repo_rate) -> vector<BondRelativeValue> {
     constexpr int horizon_days = 30;
 
-    const finkit::types::ScopedEvaluationDate evaluation_date(settlement_date);
+    optional<finkit::types::ScopedEvaluationDate> evaluation_date;
+    if (settlement_date != ql::Date()) {
+        evaluation_date.emplace(settlement_date);
+    }
 
     vector<BondRelativeValue> results;
     results.reserve(bonds.size());
@@ -333,6 +338,7 @@ export namespace finkit::valuation {
         BondRelativeValue rv;
         rv.cusip = bond.cusip;
         try {
+            finkit::types::require_date(settlement_date, "Settlement date");
             const auto ql_bond = make_ql_bond(bond, settlement_date);
             const auto valuation =
                 detail::value_from_price(bond.cusip, ql_bond, bond.clean_price, settlement_date);

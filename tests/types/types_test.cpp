@@ -1,3 +1,4 @@
+#include <cstddef>
 #include <gtest/gtest.h>
 #include <ql/quantlib.hpp>
 #include <stdexcept>
@@ -31,36 +32,64 @@ TEST(CurrencyTest, StringRoundTrip) {
     EXPECT_FALSE(string_to_currency("USDX").has_value());
 }
 
-TEST(ConventionTest, EveryCurrencyMatchesItsOvernightIndex) {
-    for (const auto ccy : all_currencies) {
-        const auto& convention = get_convention(ccy);
+// Published market conventions, written out rather than read back from the table under test.
+//
+// OIS start lags are the "Market standard" effective dates in the TP ICAP (Coex Partners) IRP
+// confirmation templates per currency, "IRP MET TEMPLATE <CCY> OIS.pdf" on tpicap.com. Also:
+// - AUD: AFMA Interest Rate Derivative Conventions (June 2025), 3.3 and 5.2: "The Start Date for
+//   Domestic Swaps is the next business day after dealing".
+// - NOK: OIS working group response to Norges Bank's ARR consultation: "Start date: Spot (T+2)".
+// - CAD: NOT CONFIRMED. T+1 follows QuantLib's MakeOIS, but the TP ICAP template says T+0 and
+//   the Bank of Canada's CARR terms for CORRA basis swaps say two business days.
+struct PublishedConvention {
+    Currency currency;
+    std::string index;
+    ql::DayCounter day_count;
+    ql::Calendar calendar;
+    int ois_settlement_days;
+    int spot_lag;
+};
+
+TEST(ConventionTest, MatchesPublishedConventions) {
+    const ql::DayCounter act360 = ql::Actual360();
+    const ql::DayCounter act365 = ql::Actual365Fixed();
+    const std::vector<PublishedConvention> published = {
+        {Currency::USD, "SOFRON Actual/360", act360, ql::UnitedStates(ql::UnitedStates::SOFR), 2,
+         2},
+        {Currency::EUR, "ESTRON Actual/360", act360, ql::TARGET(), 2, 2},
+        {Currency::GBP, "SoniaON Actual/365 (Fixed)", act365,
+         ql::UnitedKingdom(ql::UnitedKingdom::Exchange), 0, 2},
+        {Currency::JPY, "TonarON Actual/365 (Fixed)", act365, ql::Japan(), 2, 2},
+        {Currency::CHF, "SARONON Actual/360", act360, ql::Switzerland(), 2, 2},
+        {Currency::AUD, "AoniaON Actual/365 (Fixed)", act365, ql::Australia(), 1, 2},
+        {Currency::CAD, "CORRAON Actual/365 (Fixed)", act365, ql::Canada(), 1, 1},
+        {Currency::NZD, "NzocrON Actual/365 (Fixed)", act365, ql::NewZealand(), 2, 2},
+        {Currency::NOK, "NOWAON Actual/365 (Fixed)", act365, ql::Norway(), 2, 2},
+        {Currency::SEK, "SWESTRON Actual/360", act360, ql::Sweden(), 2, 2},
+    };
+    ASSERT_EQ(published.size(), all_currencies.size());
+    for (const auto& expected : published) {
+        const auto code = currency_to_string(expected.currency);
+        const auto& convention = get_convention(expected.currency);
         const auto index = make_overnight_index(convention.ois_index);
-        EXPECT_EQ(convention.currency, ccy);
-        EXPECT_EQ(index->currency().code(), currency_to_string(ccy));
-        EXPECT_EQ(convention.day_count, index->dayCounter());
-        EXPECT_EQ(convention.calendar, index->fixingCalendar());
+        EXPECT_EQ(convention.currency, expected.currency);
+        EXPECT_EQ(index->name(), expected.index) << code;
+        EXPECT_EQ(index->currency().code(), code);
+        EXPECT_EQ(convention.day_count, expected.day_count) << code;
+        EXPECT_EQ(convention.calendar, expected.calendar) << code;
+        EXPECT_EQ(convention.ois_settlement_days, expected.ois_settlement_days) << code;
+        EXPECT_EQ(convention.spot_lag, expected.spot_lag) << code;
     }
 }
 
-TEST(ConventionTest, DayCounts) {
-    for (const auto ccy : {Currency::USD, Currency::EUR, Currency::CHF, Currency::SEK}) {
-        EXPECT_EQ(get_convention(ccy).day_count, ql::Actual360()) << currency_to_string(ccy);
-    }
-    for (const auto ccy : {Currency::GBP, Currency::JPY, Currency::AUD, Currency::CAD,
-                           Currency::NZD, Currency::NOK}) {
-        EXPECT_EQ(get_convention(ccy).day_count, ql::Actual365Fixed()) << currency_to_string(ccy);
-    }
-}
-
-TEST(ConventionTest, SettlementLagsAndPips) {
-    EXPECT_EQ(get_convention(Currency::GBP).ois_settlement_days, 0);
-    EXPECT_EQ(get_convention(Currency::CAD).ois_settlement_days, 1);
-    EXPECT_EQ(get_convention(Currency::USD).ois_settlement_days, 2);
-    EXPECT_EQ(get_convention(Currency::EUR).ois_settlement_days, 2);
-    // FX spot is a separate convention: cable settles T+2 even though SONIA OIS is T+0
-    EXPECT_EQ(get_convention(Currency::GBP).spot_lag, 2);
-    EXPECT_EQ(get_convention(Currency::CAD).spot_lag, 1);
+TEST(ConventionTest, PipSizeFollowsTheQuotation) {
     EXPECT_DOUBLE_EQ(get_convention(Currency::JPY).pip_size, 0.01);
+    EXPECT_DOUBLE_EQ(fx_pip_size(Currency::EUR, Currency::USD), 0.0001);
+    EXPECT_DOUBLE_EQ(fx_pip_size(Currency::SEK, Currency::USD), 0.0001);
+    EXPECT_DOUBLE_EQ(fx_pip_size(Currency::USD, Currency::JPY), 0.01);
+    EXPECT_DOUBLE_EQ(fx_pip_size(Currency::EUR, Currency::JPY), 0.01);
+    // USD per yen: two decimals further out than 0.0001, not two fewer
+    EXPECT_DOUBLE_EQ(fx_pip_size(Currency::JPY, Currency::USD), 0.000001);
 }
 
 TEST(ConventionTest, UnknownEnumValuesThrow) {
@@ -119,6 +148,16 @@ TEST(ScopedEvaluationDateTest, UnsetDateStaysFloating) {
     EXPECT_EQ(stored_evaluation_date(), ql::Date());
 }
 
+TEST(ScopedEvaluationDateTest, RejectsAnUnsetDate) {
+    // Setting a null date would make QuantLib price as of today
+    const ql::Date original(3, ql::March, 2025);
+    ql::Settings::instance().evaluationDate() = original;
+    const ql::Date unset;
+    EXPECT_THROW(const ScopedEvaluationDate guard(unset), std::invalid_argument);
+    EXPECT_EQ(stored_evaluation_date(), original);
+    ql::Settings::instance().resetEvaluationDate();
+}
+
 TEST(ScopedEvaluationDateTest, SkipsRedundantNotifications) {
     struct Counter : ql::Observer {
         int updates{0};
@@ -169,6 +208,62 @@ TEST(TreasuryBondTest, HonorsLongFirstCoupon) {
     EXPECT_EQ(with_long.cashflows()[0]->date(), long_first);
     // One full period plus 61 of the 181 days from 15 Nov 2024 to 15 May 2025
     EXPECT_NEAR(with_long.cashflows()[0]->amount(), 2.0 * (1.0 + 61.0 / 181.0), 1e-10);
+}
+
+TEST(TreasuryBondTest, PaymentDatesDoNotMoveTheFirstCoupon) {
+    // 15 Nov 2025 is a Saturday, so the first coupon is paid on Monday the 17th
+    const ql::Date maturity(15, ql::May, 2030);
+    const ql::Date issue(15, ql::May, 2025);
+    const auto paid_monday =
+        make_treasury_bond(0.04, maturity, issue, ql::Date(17, ql::November, 2025), ql::Date());
+    EXPECT_EQ(paid_monday.cashflows()[0]->date(), ql::Date(15, ql::November, 2025));
+    EXPECT_NEAR(paid_monday.cashflows()[0]->amount(), 2.0, 1e-12);
+    // 15 Dec is 30 of the 181 days to 15 May
+    EXPECT_NEAR(paid_monday.accruedAmount(ql::Date(15, ql::December, 2025)), 2.0 * 30.0 / 181.0,
+                1e-12);
+
+    // Saturday 15 Feb 2025, then Presidents' Day: paid on Tuesday the 18th
+    const auto after_holiday =
+        make_treasury_bond(0.04, ql::Date(15, ql::August, 2034), ql::Date(15, ql::August, 2024),
+                           ql::Date(18, ql::February, 2025), ql::Date());
+    EXPECT_EQ(after_holiday.cashflows()[0]->date(), ql::Date(15, ql::February, 2025));
+
+    // Month-end cycle: Sunday 31 Aug 2025, then Labor Day
+    const auto month_end =
+        make_treasury_bond(0.04, ql::Date(28, ql::February, 2030), ql::Date(28, ql::February, 2025),
+                           ql::Date(2, ql::September, 2025), ql::Date());
+    EXPECT_EQ(month_end.cashflows()[0]->date(), ql::Date(31, ql::August, 2025));
+}
+
+TEST(TreasuryBondTest, NominalAndPaymentFirstCouponDatesAgree) {
+    // Short (6 month) and long (12 month) first coupons on mid-month and month-end cycles
+    const ql::Calendar payments = ql::UnitedStates(ql::UnitedStates::FederalReserve);
+    int moved = 0;
+    for (int month = 0; month < 120; ++month) {
+        const ql::Date mid = ql::Date(15, ql::January, 2020) + month * ql::Months;
+        for (const auto& maturity : {mid, ql::Date::endOfMonth(mid)}) {
+            const auto cycle = [&](int months) {
+                return ql::NullCalendar().advance(maturity, -months, ql::Months, ql::Unadjusted,
+                                                  ql::Date::isEndOfMonth(maturity));
+            };
+            const ql::Date issue = cycle(60);
+            for (const auto& nominal : {cycle(54), cycle(48)}) {
+                const ql::Date paid = payments.adjust(nominal, ql::Following);
+                moved += paid != nominal ? 1 : 0;
+                const auto expected =
+                    make_treasury_bond(0.04, maturity, issue, nominal, ql::Date());
+                const auto actual = make_treasury_bond(0.04, maturity, issue, paid, ql::Date());
+                ASSERT_EQ(expected.cashflows()[0]->date(), nominal);
+                ASSERT_EQ(actual.cashflows().size(), expected.cashflows().size());
+                for (std::size_t i = 0; i < actual.cashflows().size(); ++i) {
+                    ASSERT_EQ(actual.cashflows()[i]->date(), expected.cashflows()[i]->date());
+                    ASSERT_DOUBLE_EQ(actual.cashflows()[i]->amount(),
+                                     expected.cashflows()[i]->amount());
+                }
+            }
+        }
+    }
+    EXPECT_GT(moved, 100);
 }
 
 TEST(TreasuryBondTest, FirstCouponNeedsAnIssueDate) {

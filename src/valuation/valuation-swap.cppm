@@ -80,14 +80,18 @@ auto get_ois_day_counter(Currency ccy) -> ql::DayCounter {
 // Implementation details (not exported)
 namespace finkit::valuation::detail {
 
-/// Index and engine for one currency on one pair of curves, reusable across swaps
+/// Index and engine for one currency on one pair of curves, reusable across swaps.
+/// While it lives, the index has no fixings from the valuation date on: a swap starting that
+/// day would otherwise use a rate that is only published later.
 class OISPricer {
 public:
     OISPricer(Currency currency, OvernightIndex index,
               const ql::Handle<ql::YieldTermStructure>& forecast_curve,
-              const ql::Handle<ql::YieldTermStructure>& discount_curve)
+              const ql::Handle<ql::YieldTermStructure>& discount_curve,
+              const ql::Date& valuation_date)
         : settlement_days_(finkit::types::get_convention(currency).ois_settlement_days),
           index_(finkit::types::make_overnight_index(index, forecast_curve)),
+          known_fixings_(*index_, valuation_date),
           engine_(ql::ext::make_shared<ql::DiscountingSwapEngine>(discount_curve)) {
         if (finkit::types::get_convention(currency).ois_index != index) {
             throw std::invalid_argument(fmt::format("Overnight index {} does not match currency {}",
@@ -127,6 +131,7 @@ public:
 private:
     int settlement_days_;
     ql::ext::shared_ptr<ql::OvernightIndex> index_;
+    finkit::types::ScopedIndexFixings known_fixings_;
     ql::ext::shared_ptr<ql::PricingEngine> engine_;
 };
 
@@ -158,10 +163,11 @@ export namespace finkit::valuation {
     try {
         const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
 
-        const detail::OISPricer pricer(spec.currency, spec.index, forecast_curve, discount_curve);
-        const detail::OISPricer shifted_pricer(spec.currency, spec.index,
-                                               detail::shift_up_1bp(forecast_curve),
-                                               detail::shift_up_1bp(discount_curve));
+        const detail::OISPricer pricer(spec.currency, spec.index, forecast_curve, discount_curve,
+                                       valuation_date);
+        const detail::OISPricer shifted_pricer(
+            spec.currency, spec.index, detail::shift_up_1bp(forecast_curve),
+            detail::shift_up_1bp(discount_curve), valuation_date);
         const auto swap = pricer.make_swap(spec);
 
         SwapValuation result;
@@ -200,7 +206,7 @@ export namespace finkit::valuation {
                                   Currency currency, OvernightIndex index,
                                   const ql::Date& valuation_date) -> vector<double> {
     const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
-    const detail::OISPricer pricer(currency, index, forecast_curve, discount_curve);
+    const detail::OISPricer pricer(currency, index, forecast_curve, discount_curve, valuation_date);
 
     vector<double> rates;
     rates.reserve(tenors.size());
@@ -268,8 +274,9 @@ export namespace finkit::valuation {
 
     const finkit::types::ScopedEvaluationDate evaluation_date(valuation_date);
     const auto shifted_curve = detail::shift_up_1bp(curve);
-    const detail::OISPricer pricer(currency, index, curve, curve);
-    const detail::OISPricer shifted_pricer(currency, index, shifted_curve, shifted_curve);
+    const detail::OISPricer pricer(currency, index, curve, curve, valuation_date);
+    const detail::OISPricer shifted_pricer(currency, index, shifted_curve, shifted_curve,
+                                           valuation_date);
 
     double total_dv01 = 0.0;
     for (const auto& spec : swaps) {

@@ -86,9 +86,21 @@ TEST(OISSwapTest, LegBpvs) {
     EXPECT_NEAR(receiver.fixed_leg_bpv, -payer.fixed_leg_bpv, 1e-8);
 }
 
-TEST(OISSwapTest, EveryCurrencyUsesItsOwnConventions) {
+TEST(OISSwapTest, EveryCurrencyStartsOnItsPublishedDate) {
+    // Traded Monday 3 March 2025, a week without holidays in any of these centers. Sources for
+    // the start lags are with ConventionTest.MatchesPublishedConventions in types_test.cpp; CAD
+    // is not confirmed.
+    const ql::Date monday(3, ql::March, 2025);
+    const ql::Date tuesday(4, ql::March, 2025);
+    const ql::Date wednesday(5, ql::March, 2025);
+    const std::vector<std::pair<Currency, ql::Date>> starts = {
+        {Currency::USD, wednesday}, {Currency::EUR, wednesday}, {Currency::GBP, monday},
+        {Currency::JPY, wednesday}, {Currency::CHF, wednesday}, {Currency::AUD, tuesday},
+        {Currency::CAD, tuesday},   {Currency::NZD, wednesday}, {Currency::NOK, wednesday},
+        {Currency::SEK, wednesday}};
+    ASSERT_EQ(starts.size(), all_currencies.size());
     const auto curve = flat_curve(0.03);
-    for (const auto ccy : all_currencies) {
+    for (const auto& [ccy, start] : starts) {
         const auto& convention = get_convention(ccy);
         OISSwapSpec spec;
         spec.currency = ccy;
@@ -97,9 +109,8 @@ TEST(OISSwapTest, EveryCurrencyUsesItsOwnConventions) {
         spec.fixed_rate = 0.03;
         const auto result = value_ois_swap(spec, curve, curve, today);
         ASSERT_TRUE(result.success) << currency_to_string(ccy) << ": " << result.error_message;
-        EXPECT_EQ(result.effective_date,
-                  convention.calendar.advance(today, convention.ois_settlement_days, ql::Days))
-            << currency_to_string(ccy);
+        EXPECT_EQ(result.effective_date, start) << currency_to_string(ccy);
+        EXPECT_EQ(result.maturity_date, start + 2 * ql::Years) << currency_to_string(ccy);
     }
 }
 
@@ -182,6 +193,40 @@ TEST(OISSwapTest, RejectsUnusableNotionalsAndRates) {
         expect_rejected(make_spec(true, rate), "fixed rate");
     }
     EXPECT_TRUE(value_ois_swap(make_spec(true, -0.005), curve, curve, today).success);
+}
+
+TEST(OISSwapTest, ValuationDateFixingIsNotUsed) {
+    // SONIA swaps accrue from the valuation date, whose fixing is published a day later
+    const auto curve = flat_curve(0.04);
+    OISSwapSpec spec = make_spec(true, 0.04, 1);
+    spec.currency = Currency::GBP;
+    spec.index = OvernightIndex::SONIA;
+    const auto par = [&] {
+        return par_swap_rate(1, curve, curve, Currency::GBP, OvernightIndex::SONIA, today);
+    };
+    const auto clean = value_ois_swap(spec, curve, curve, today);
+    const double clean_par = par();
+    ASSERT_TRUE(clean.success) << clean.error_message;
+    // One annual payment: the par rate is the simple rate over the year
+    EXPECT_NEAR(clean_par, std::exp(0.04) - 1.0, 1e-12);
+
+    ql::Sonia sonia;
+    sonia.addFixing(today, 0.20);
+    EXPECT_DOUBLE_EQ(value_ois_swap(spec, curve, curve, today).npv, clean.npv);
+    EXPECT_DOUBLE_EQ(par(), clean_par);
+    EXPECT_DOUBLE_EQ(portfolio_dv01({spec}, curve, today), clean.dv01);
+    EXPECT_DOUBLE_EQ(sonia.timeSeries()[today], 0.20);
+    EXPECT_EQ(sonia.timeSeries().size(), 1U);
+    ql::IndexManager::instance().clearHistories();
+}
+
+TEST(OISSwapTest, RequiresAValuationDate) {
+    const auto curve = flat_curve(0.04);
+    const ql::Date unset;
+    EXPECT_FALSE(value_ois_swap(make_spec(true), curve, curve, unset).success);
+    EXPECT_THROW((void)par_swap_rate(5, curve, curve, Currency::USD, OvernightIndex::SOFR, unset),
+                 std::invalid_argument);
+    EXPECT_THROW((void)portfolio_dv01({make_spec(true)}, curve, unset), std::invalid_argument);
 }
 
 TEST(PortfolioDV01Test, RejectsMixedCurrencies) {

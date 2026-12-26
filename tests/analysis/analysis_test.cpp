@@ -1,6 +1,8 @@
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <ql/quantlib.hpp>
+#include <stdexcept>
 
 import finkit.analysis;
 
@@ -76,6 +78,23 @@ TEST(AnalysisTest, RestoresEvaluationDate) {
     EXPECT_ANY_THROW((void)yield_from_price(coupon, settle, settle, 98.0)); // Matured
     EXPECT_EQ(ql::Settings::instance().evaluationDate().value(), original);
     ql::Settings::instance().resetEvaluationDate();
+}
+
+TEST(AnalysisTest, RejectsMissingInputs) {
+    const ql::Date unset;
+    const ql::Date issue(15, ql::November, 2024); // Lets the bond itself be built without a date
+    const ql::Handle<ql::YieldTermStructure> curve(
+        ql::ext::make_shared<ql::FlatForward>(settle, 0.04, ql::Actual365Fixed()));
+    EXPECT_THROW((void)price_bond(coupon, maturity, unset, curve, issue), std::invalid_argument);
+    EXPECT_THROW((void)yield_from_price(coupon, maturity, unset, 98.0, issue),
+                 std::invalid_argument);
+    EXPECT_THROW((void)modified_duration(coupon, maturity, unset, 0.04, issue),
+                 std::invalid_argument);
+    for (const double price : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        EXPECT_THROW((void)yield_from_price(coupon, maturity, settle, price),
+                     std::invalid_argument);
+    }
 }
 
 TEST(AnalysisTest, ReexportsBasisFunctions) {
