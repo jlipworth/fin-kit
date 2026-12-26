@@ -94,6 +94,26 @@ TEST(BondValuationTest, FailuresAreExplicit) {
     EXPECT_ANY_THROW((void)calculate_z_spread(matured, flat_curve(0.04), settle));
 }
 
+TEST(BondValuationTest, RequiresASettlementDate) {
+    auto bond = make_bond();
+    bond.clean_price = 98.0;
+    const ql::Date unset;
+    const auto curve = flat_curve(0.04);
+    for (const auto& result :
+         {value_bond(bond, curve, unset), value_bond_from_price(bond, 98.0, unset)}) {
+        EXPECT_FALSE(result.success);
+        EXPECT_FALSE(result.error_message.empty());
+        EXPECT_EQ(result.yield_to_maturity, 0.0);
+    }
+    EXPECT_THROW((void)calculate_z_spread(bond, curve, unset), std::invalid_argument);
+    EXPECT_THROW((void)calculate_carry(bond, 0.04, unset, 30), std::invalid_argument);
+    const std::vector<Bond> bonds = {bond};
+    const auto ranked = rank_bonds(bonds, curve, unset, 0.04);
+    ASSERT_EQ(ranked.size(), 1U);
+    EXPECT_FALSE(ranked[0].success);
+    EXPECT_EQ(ranked[0].rank, 0);
+}
+
 TEST(MakeQlBondTest, MonthEndAndFirstCoupon) {
     auto eom = make_bond("EOM", 0.04, ql::Date(28, ql::February, 2027));
     eom.issue_date = ql::Date(28, ql::February, 2025);
@@ -116,6 +136,21 @@ TEST(ZSpreadTest, RecoversKnownSpreadInBps) {
     EXPECT_NEAR(calculate_z_spread(bond, flat_curve(0.040), settle), 50.0, 1e-5);
 }
 
+TEST(ZSpreadTest, RejectsMissingPrices) {
+    auto bond = make_bond();
+    for (const double price : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+        bond.clean_price = price;
+        EXPECT_THROW((void)calculate_z_spread(bond, flat_curve(0.04), settle),
+                     std::invalid_argument)
+            << price;
+    }
+    // Deep discounts are real prices: a zero coupon bond at 20 yields well over 10%
+    auto deep = make_bond("DEEP", 0.0);
+    deep.clean_price = 20.0;
+    EXPECT_GT(calculate_z_spread(deep, flat_curve(0.04), settle), 1000.0);
+}
+
 // Return per unit of dirty price from holding at an unchanged semiannual yield, less repo.
 // `fraction` is the part of a coupon period the horizon covers.
 auto expected_carry_return(double yield, double fraction, double repo, int days) -> double {
@@ -131,6 +166,10 @@ TEST(CarryTest, IsReturnOverRepoAtUnchangedYield) {
     EXPECT_NEAR(calculate_carry(bond, 0.045, settle, 30) / valuation.dirty_price,
                 expected_carry_return(valuation.yield_to_maturity, 30.0 / 181.0, 0.045, 30), 1e-10);
     EXPECT_NEAR(calculate_carry(bond, 0.045, settle, 0), 0.0, 1e-12);
+
+    // From a separate street-convention pricer: 4% due 15 Nov 2034 at 98, 30 days
+    EXPECT_NEAR(valuation.yield_to_maturity, 0.0425041808, 1e-9);
+    EXPECT_NEAR(calculate_carry(bond, 0.045, settle, 30), -0.0254954166, 1e-8);
 }
 
 TEST(CarryTest, CountsCouponsPaidWithinTheHorizon) {
@@ -266,19 +305,21 @@ TEST(RollDownTest, RejectsInvalidInputs) {
 }
 
 TEST(RankBondsTest, ScoreIsAnnualizedReturnOverRepo) {
-    const auto curve = sloped_curve(0.03, 0.001);
+    // 4% due 15 Nov 2034 at 98 on a flat 4.00% curve. Expected values come from a separate
+    // street-convention pricer, not from calculate_carry().
     auto bond = make_bond();
-    set_market(bond, curve, 0.25);
-
+    bond.clean_price = 98.0;
     const std::vector<Bond> bonds = {bond};
-    const auto ranked = rank_bonds(bonds, curve, settle, 0.03);
+    const auto ranked = rank_bonds(bonds, flat_curve(0.04), settle, 0.03);
     ASSERT_EQ(ranked.size(), 1U);
     const auto& rv = ranked[0];
     ASSERT_TRUE(rv.success) << rv.error_message;
-    EXPECT_NEAR(rv.z_spread, calculate_z_spread(bond, curve, settle), 1e-9);
-    EXPECT_NEAR(rv.carry, calculate_carry(bond, 0.03, settle, 30), 1e-12);
-    EXPECT_NEAR(rv.score_bps, (rv.carry + rv.roll_down) / bond.full_price() * 1e4 * 365.0 / 30.0,
-                1e-9);
+    EXPECT_NEAR(rv.carry, 0.0978471249, 1e-8);
+    EXPECT_NEAR(rv.roll_down, 0.0, 1e-9); // Nothing to roll down on a flat curve
+    // Dirty price 98 + 2 x 61/181
+    EXPECT_NEAR(rv.score_bps, 0.0978471249 / 98.6740331492 * 1e4 * 365.0 / 30.0, 1e-5);
+    // The 25bp of extra yield, give or take the curve's ACT/365 day count
+    EXPECT_NEAR(rv.z_spread, 25.0, 0.5);
 }
 
 TEST(RankBondsTest, CouponLevelDoesNotMatterOnAFlatCurve) {

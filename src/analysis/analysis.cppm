@@ -56,10 +56,11 @@ using finkit::basis::value_delivery_options;
     return bond.cleanPrice();
 }
 
-/// Calculate yield to maturity from clean price
+/// Calculate yield to maturity from a positive, finite clean price
 [[nodiscard]] auto yield_from_price(double coupon, const ql::Date& maturity,
                                     const ql::Date& settle_date, double clean_price,
                                     const ql::Date& issue_date = ql::Date()) -> double {
+    finkit::types::require_price(clean_price, "Bond clean price");
     const finkit::types::ScopedEvaluationDate evaluation_date(settle_date);
     const auto bond =
         finkit::types::make_treasury_bond(coupon, maturity, issue_date, ql::Date(), settle_date);

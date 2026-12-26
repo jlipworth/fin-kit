@@ -6,6 +6,7 @@ module;
 #include <cmath>
 #include <cstddef>
 #include <exception>
+#include <map>
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <spdlog/spdlog.h>
@@ -38,6 +39,7 @@ using RateHelpers = std::vector<ql::ext::shared_ptr<ql::RateHelper>>;
 [[nodiscard]] auto make_ois_helper(
     double rate, const ql::Period& tenor, int settlement_days, const ql::Calendar& calendar,
     const ql::ext::shared_ptr<ql::OvernightIndex>& index) -> ql::ext::shared_ptr<ql::RateHelper> {
+    finkit::types::require_rate(rate, "OIS rate");
     return ql::ext::make_shared<ql::OISRateHelper>(
         static_cast<ql::Natural>(settlement_days), tenor, make_quote(rate), index,
         ql::Handle<ql::YieldTermStructure>(), // Discount on the curve being built
@@ -57,45 +59,39 @@ using RateHelpers = std::vector<ql::ext::shared_ptr<ql::RateHelper>>;
         calendar); // Overnight calendar
 }
 
-/// Restores an index's stored fixings on scope exit, including when an exception unwinds.
-///
-/// QuantLib keeps fixings in a process-wide store shared by every instance of the index,
-/// so concurrent pricing still needs external synchronization.
-class ScopedIndexFixings {
-public:
-    explicit ScopedIndexFixings(const ql::Index& index)
-        : name_(index.name()), history_(index.timeSeries()) {}
-
-    ~ScopedIndexFixings() {
-        try {
-            // setHistory() notifies observers before it writes. Defer that, so they see the
-            // restored fixings and one that throws cannot prevent the restore.
-            auto& updates = ql::ObservableSettings::instance();
-            const bool defer = updates.updatesEnabled();
-            if (defer) {
-                updates.disableUpdates(true);
-            }
-            QL_DEPRECATED_DISABLE_WARNING // Index offers no exact replacement
-            ql::IndexManager::instance()
-                .setHistory(name_, std::move(history_));
-            QL_DEPRECATED_ENABLE_WARNING
-            if (defer) {
-                updates.enableUpdates();
-            }
-        } catch (...) { // NOLINT(bugprone-empty-catch)
-            // Only the deferred notification can fail, after the fixings are restored
-        }
+/// Throws unless the contract has a usable price and something left to solve for
+void check_future(const finkit::types::SOFRFuture& future, const ql::Date& settle_date,
+                  const ql::Calendar& calendar) {
+    const auto label = fmt::format("SOFR future {}", future.contract_code);
+    finkit::types::require_date(future.reference_start, label + " reference start");
+    finkit::types::require_date(future.reference_end, label + " reference end");
+    if (future.reference_end <= future.reference_start) {
+        throw std::invalid_argument(label + " reference period ends before it starts");
     }
+    const double futures_rate = (100.0 - future.price) / 100.0;
+    finkit::types::require_rate(futures_rate, label + " price-implied rate");
+    finkit::types::require_rate(futures_rate - future.convexity_adj.value_or(0.0),
+                                label + " convexity-adjusted rate");
+    // The fixing of the last business day before settlement runs until the next one. If that
+    // reaches the end of the period, every rate is known and the price constrains nothing.
+    if (calendar.adjust(settle_date, ql::Following) >= future.reference_end) {
+        throw std::invalid_argument(label + " has no unknown fixings left at settlement");
+    }
+}
 
-    ScopedIndexFixings(const ScopedIndexFixings&) = delete;
-    auto operator=(const ScopedIndexFixings&) -> ScopedIndexFixings& = delete;
-    ScopedIndexFixings(ScopedIndexFixings&&) = delete;
-    auto operator=(ScopedIndexFixings&&) -> ScopedIndexFixings& = delete;
-
-private:
-    std::string name_;
-    ql::TimeSeries<ql::Real> history_;
-};
+/// Whether any of the meetings falls in the calendar month after `meeting`
+[[nodiscard]] auto has_meeting_next_month(const std::vector<finkit::types::FOMCMeeting>& meetings,
+                                          const finkit::types::FOMCMeeting& meeting) -> bool {
+    const ql::Date unset;
+    if (meeting.meeting_date == unset) {
+        return false;
+    }
+    const ql::Date next_month = ql::Date::endOfMonth(meeting.meeting_date) + 1;
+    return std::any_of(meetings.begin(), meetings.end(), [&](const auto& other) {
+        return other.meeting_date != unset && other.meeting_date.year() == next_month.year() &&
+               other.meeting_date.month() == next_month.month();
+    });
+}
 
 /// A curve usable up to `max_date`, which may lie past its last node. The stretch beyond
 /// the node uses the curve's own flat-forward extrapolation.
@@ -172,6 +168,8 @@ solve_curve(const ql::Date& reference_date, const RateHelpers& helpers,
 /// Bootstrap the helpers as configured and report the curve at its pillars.
 /// Zero rates use `config.compounding` (annual frequency where that applies);
 /// forwards are instantaneous. `max_date` extends the curve past its last pillar if later.
+/// Throws if a solved zero rate is implausible: a contract with little of its period left
+/// magnifies any inconsistency between its price and the fixings.
 [[nodiscard]] auto build_curve(const ql::Date& reference_date, const RateHelpers& helpers,
                                const ql::DayCounter& day_count, const ql::Calendar& calendar,
                                const CurveConfig& config,
@@ -197,6 +195,12 @@ solve_curve(const ql::Date& reference_date, const RateHelpers& helpers,
     }
 
     for (const auto& date : result.pillar_dates) {
+        if (date > reference_date) {
+            // Independent of the configured day count and compounding
+            const double years = static_cast<double>(date - reference_date) / 365.0;
+            finkit::types::require_rate(-std::log(result.curve->discount(date)) / years,
+                                        "Solved zero rate");
+        }
         result.discount_factors.push_back(result.curve->discount(date));
         result.zero_rates.push_back(
             result.curve->zeroRate(date, day_count, config.compounding, ql::Annual).rate());
@@ -290,9 +294,13 @@ auto discount_factor(const ql::YieldTermStructure& curve, const ql::Date& date) 
 /// Futures are quoted by `price`; `convexity_adj` is the decimal futures-minus-forward
 /// rate. SR1 settles to the simple average of daily rates, SR3 to the compounded rate.
 ///
+/// Futures and swap rates must be plausible (see `types::is_plausible_rate`), and a future
+/// needs at least one fixing still unknown at settlement.
+///
 /// `fixings` before `settle_date` override QuantLib's stored SOFR history for this call
-/// only. The curve ends at its last pillar, or at the next business day after an SR1 month
-/// that ends on a non-business day, whose last overnight rate runs until then.
+/// only. Later ones, supplied or stored, are ignored: SOFR for the settlement date is only
+/// published the next business day. The curve ends at its last pillar, or at the next business day
+/// after an SR1 month that ends on a non-business day, whose last overnight rate runs until then.
 [[nodiscard]] auto
 bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>& futures,
                      const vector<OISQuote>& swaps, const ql::Date& settle_date,
@@ -304,16 +312,15 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
         const auto& convention = get_convention(Currency::USD);
         const auto sofr = finkit::types::make_overnight_index(convention.ois_index);
 
-        // Fixings are stored globally in QuantLib: overwrite them, then put them back
-        optional<detail::ScopedIndexFixings> stored_fixings;
-        if (!fixings.empty()) {
-            stored_fixings.emplace(*sofr);
-        }
+        std::map<ql::Date, double> supplied_fixings;
         for (const auto& fixing : fixings) {
+            finkit::types::require_date(fixing.fixing_date, "SOFR fixing date");
             if (fixing.fixing_date < settle_date) {
-                sofr->addFixing(fixing.fixing_date, fixing.rate, true);
+                finkit::types::require_rate(fixing.rate, "SOFR fixing");
+                supplied_fixings[fixing.fixing_date] = fixing.rate;
             }
         }
+        const finkit::types::ScopedIndexFixings known_fixings(*sofr, settle_date, supplied_fixings);
 
         detail::RateHelpers helpers;
         helpers.reserve(futures.size() + swaps.size());
@@ -321,6 +328,7 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
         // Futures (short end)
         ql::Date max_date;
         for (const auto& fut : futures) {
+            detail::check_future(fut, settle_date, convention.calendar);
             if (fut.type == SOFRFuturesType::SR1) {
                 max_date = std::max(max_date,
                                     convention.calendar.adjust(fut.reference_end, ql::Following));
@@ -367,7 +375,8 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
 /// `day_count` is the curve's day count and takes precedence over `config.day_count`.
 /// `calendar` drives swap settlement, fixing and payment dates; pass an empty
 /// `ql::Calendar()` for the currency's standard one. The overnight index and settlement
-/// lag come from the currency's convention.
+/// lag come from the currency's convention. Rates must be plausible (see
+/// `types::is_plausible_rate`). Stored fixings from `settle_date` on are ignored.
 [[nodiscard]] auto
 bootstrap_ois_curve(const vector<OISQuote>& quotes, Currency currency,
                     const ql::DayCounter& day_count, const ql::Calendar& calendar,
@@ -379,6 +388,8 @@ bootstrap_ois_curve(const vector<OISQuote>& quotes, Currency currency,
         const finkit::types::ScopedEvaluationDate evaluation_date(settle_date);
         const auto& convention = get_convention(currency);
         const auto index = finkit::types::make_overnight_index(convention.ois_index);
+        // Matters where swaps start on the settlement date, as for SONIA
+        const finkit::types::ScopedIndexFixings known_fixings(*index, settle_date);
         const ql::Calendar swap_calendar = calendar.empty() ? convention.calendar : calendar;
 
         if (quotes.empty()) {
@@ -433,69 +444,87 @@ struct FedProbabilityResult {
 
 /// Calculate implied Fed rate from Fed Funds futures price
 /// Price = 100 - average_rate_for_month
+/// Throws if the rate is implausible (see `types::is_plausible_rate`), as for a missing price
 auto implied_rate_from_ff_futures(double futures_price) -> double {
-    return (100.0 - futures_price) / 100.0;
+    const double rate = (100.0 - futures_price) / 100.0;
+    finkit::types::require_rate(rate, "Rate implied by the futures price");
+    return rate;
 }
 
-/// Calculate Fed probabilities using the meeting month vs prior month approach
-/// Requires:
-/// - Fed Funds future for the meeting month
-/// - Number of days until FOMC meeting in that month
-/// - Current target rate
+/// Calculate Fed probabilities from Fed Funds futures and the current target rate
 ///
-/// A new target takes effect the day after the meeting, so when the meeting falls on
-/// the last day of the month its own contract settles entirely at the old rate. The
-/// move is then read from `next_month_futures_price` (assuming no meeting in that
-/// month); without it the result has `success == false`.
+/// A new target takes effect the day after the meeting. The post-meeting rate comes from:
+/// - `next_month_futures_price` when supplied: with no meeting in that month, the whole
+///   contract settles at the new rate. Leave it out if the next month has a meeting of its
+///   own, since its average then mixes two decisions
+///   (`calculate_cumulative_fed_probabilities` does this from its meeting list).
+/// - otherwise the meeting month's own contract, `ff_futures_price`, after removing the days
+///   up to the meeting at `current_target_rate`. This divides by the days left in the month,
+///   so noise in the price grows by days_in_month / days_left: 31 times for a meeting on the
+///   30th. On the last day of the month nothing is left and the result has
+///   `success == false`.
 ///
-/// `current_target_rate` and the rate implied by the futures price used must be finite and
-/// between -10% and 50%, or the result has `success == false`. That also catches missing
-/// (0.0) prices, rates passed as prices and percentages passed as decimals.
+/// The two cases complement each other. Scheduled meetings are about six weeks apart, so a
+/// next month with its own meeting only follows a meeting well before month-end (18 June and
+/// 30 July 2025, say), for which the meeting month's contract is well conditioned.
+///
+/// The result also has `success == false` if:
+/// - a date is unset, or the meeting is before `valuation_date` (the day itself is allowed:
+///   the decision comes in the afternoon),
+/// - `current_target_rate`, the rate implied by the futures price used, or the post-meeting
+///   rate is not a decimal between -10% and 50%. That catches missing (0.0) prices, rates
+///   passed as prices and percentages passed as decimals,
+/// - the implied move exceeds 5 percentage points, far beyond any single FOMC decision: the
+///   price is then inconsistent with the current rate.
 [[nodiscard]] auto calculate_fed_probability(
     double ff_futures_price, const ql::Date& meeting_date, double current_target_rate,
     const ql::Date& valuation_date,
     optional<double> next_month_futures_price = std::nullopt) -> FedProbabilityResult {
+    constexpr double max_move = 0.05;
+
     FedProbabilityResult result;
     result.meeting_date = meeting_date;
     result.current_target_rate = current_target_rate;
-    result.days_to_meeting = static_cast<int>(meeting_date - valuation_date);
     result.implied_rate_pre = current_target_rate;
 
-    // Days up to and including the meeting (current rate) vs after it (new rate)
-    const int days_in_month = ql::Date::endOfMonth(meeting_date).dayOfMonth();
-    const int days_before = meeting_date.dayOfMonth();
-    const int days_after = days_in_month - days_before;
+    try {
+        finkit::types::require_date(meeting_date, "Meeting date");
+        finkit::types::require_date(valuation_date, "Valuation date");
+        result.days_to_meeting = static_cast<int>(meeting_date - valuation_date);
+        if (result.days_to_meeting < 0) {
+            throw std::invalid_argument("The meeting is before the valuation date");
+        }
+        finkit::types::require_rate(current_target_rate, "Current target rate");
 
-    const auto fail = [&](const char* message) {
+        double post_rate = 0.0;
+        if (next_month_futures_price) {
+            post_rate = implied_rate_from_ff_futures(*next_month_futures_price);
+        } else {
+            // Days up to and including the meeting (current rate) vs after it (new rate)
+            const int days_in_month = ql::Date::endOfMonth(meeting_date).dayOfMonth();
+            const int days_before = meeting_date.dayOfMonth();
+            const int days_after = days_in_month - days_before;
+            if (days_after == 0) {
+                throw std::invalid_argument(
+                    "Month-end meeting: the next month's futures price is required");
+            }
+            // implied_avg = (days_before * current_rate + days_after * post_rate) / days_in_month
+            const double implied_avg = implied_rate_from_ff_futures(ff_futures_price);
+            post_rate =
+                (implied_avg * days_in_month - days_before * current_target_rate) / days_after;
+        }
+        finkit::types::require_rate(post_rate, "Post-meeting rate");
+        if (std::abs(post_rate - current_target_rate) > max_move) {
+            throw std::invalid_argument(
+                "The futures price implies a move of more than 5 percentage points");
+        }
+        result.implied_rate_post = post_rate;
+    } catch (const std::invalid_argument& e) {
         result.implied_rate_post = current_target_rate;
         result.success = false;
-        result.error_message = message;
+        result.error_message = e.what();
         spdlog::warn("Fed probability: {}", result.error_message);
         return result;
-    };
-    // Written so that NaN is rejected
-    const auto is_plausible = [](double rate) {
-        return rate >= -0.10 && rate <= 0.50;
-    };
-
-    if (!is_plausible(current_target_rate)) {
-        return fail("The current target rate must be a decimal between -10% and 50%");
-    }
-    if (days_after == 0 && !next_month_futures_price) {
-        return fail("Month-end meeting: the next month's futures price is required");
-    }
-    const double implied_rate =
-        implied_rate_from_ff_futures(days_after > 0 ? ff_futures_price : *next_month_futures_price);
-    if (!is_plausible(implied_rate)) {
-        return fail("The futures price must imply a rate between -10% and 50%");
-    }
-
-    if (days_after > 0) {
-        // implied_avg = (days_before * current_rate + days_after * post_rate) / days_in_month
-        result.implied_rate_post =
-            (implied_rate * days_in_month - days_before * current_target_rate) / days_after;
-    } else {
-        result.implied_rate_post = implied_rate;
     }
 
     // Calculate expected move
@@ -528,9 +557,14 @@ struct CumulativeFedProbabilities {
     double implied_terminal_rate{0.0}; // After the last supplied meeting, any year
 };
 
-/// `next_month_futures_prices` is either empty or parallel to `meetings`, and is only
-/// used for month-end meetings (see `calculate_fed_probability`). A meeting that cannot
-/// be resolved is reported with `success == false` and leaves the rate path unchanged.
+/// `next_month_futures_prices` is either empty or parallel to `meetings`: the contract for the
+/// month after each meeting, preferred over the meeting month's own (see
+/// `calculate_fed_probability`). One for a month in which another of the `meetings` falls is
+/// not used, so list every scheduled meeting.
+///
+/// A meeting that cannot be resolved, including one before `valuation_date`, is reported with
+/// `success == false` and leaves the rate path and the totals unchanged. `current_target_rate`
+/// must therefore already reflect past meetings.
 [[nodiscard]] auto calculate_cumulative_fed_probabilities(
     const vector<double>& ff_futures_prices, const vector<FOMCMeeting>& meetings,
     double current_target_rate, const ql::Date& valuation_date,
@@ -546,8 +580,11 @@ struct CumulativeFedProbabilities {
     }
 
     for (std::size_t i = 0; i < meetings.size(); ++i) {
-        const auto next_month_price =
+        auto next_month_price =
             next_month_futures_prices.empty() ? std::nullopt : next_month_futures_prices[i];
+        if (next_month_price && detail::has_meeting_next_month(meetings, meetings[i])) {
+            next_month_price = std::nullopt;
+        }
         const auto prob = calculate_fed_probability(ff_futures_prices[i], meetings[i].meeting_date,
                                                     result.implied_terminal_rate, valuation_date,
                                                     next_month_price);

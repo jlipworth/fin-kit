@@ -54,28 +54,38 @@ struct InterimCoupons {
     return coupons;
 }
 
-[[nodiscard]] auto is_positive_finite(double value) -> bool {
-    return std::isfinite(value) && value > 0.0;
+/// Price paid at settlement: clean price plus accrued from the coupon schedule. The bond's
+/// own `accrued_interest` and `dirty_price` are not used, since unset or stale values would
+/// pass for cheapness.
+[[nodiscard]] auto purchase_price(const finkit::types::Bond& bond,
+                                  const ql::Date& settle_date) -> double {
+    return bond.clean_price + finkit::types::make_treasury_bond(bond.coupon, bond.maturity,
+                                                                bond.issue_date,
+                                                                bond.first_coupon_date, settle_date)
+                                  .accruedAmount(settle_date);
+}
+
+/// The conversion factor as CME publishes it and invoices on it
+[[nodiscard]] auto published_factor(double conversion_factor) -> double {
+    return std::round(conversion_factor * 10'000.0) / 10'000.0;
 }
 
 /// Face value of one contract, from the product when the contract does not state it
 [[nodiscard]] auto contract_face(const finkit::types::FuturesContract& futures) -> double {
-    if (is_positive_finite(futures.notional)) {
+    if (finkit::types::is_valid_price(futures.notional)) {
         return futures.notional;
     }
     return futures.product == TreasuryFuturesProduct::TU ? 200'000.0 : 100'000.0;
 }
 
-/// Finite, positive and uncrossed
-[[nodiscard]] auto is_valid_fx_quote(double mid, double bid, double ask) -> bool {
-    return is_positive_finite(mid) && is_positive_finite(bid) && is_positive_finite(ask) &&
-           bid <= ask;
+/// Positive, finite and ordered
+[[nodiscard]] auto is_valid_fx_quote(double bid, double mid, double ask) -> bool {
+    return finkit::types::is_valid_price(bid) && finkit::types::is_ordered_quote(bid, mid, ask);
 }
 
-/// Finite and uncrossed; negative rates are fine
+/// Finite and ordered; negative rates are fine
 [[nodiscard]] auto is_valid_rate_quote(const finkit::types::InterestRate& rate) -> bool {
-    return std::isfinite(rate.rate_mid) && std::isfinite(rate.rate_bid) &&
-           std::isfinite(rate.rate_ask) && rate.rate_bid <= rate.rate_ask;
+    return finkit::types::is_ordered_quote(rate.rate_bid, rate.rate_mid, rate.rate_ask);
 }
 
 } // namespace finkit::basis::detail
@@ -107,6 +117,7 @@ using finkit::types::XCCYBasisSwap;
 
 // Use types functions
 using finkit::types::currency_to_string;
+using finkit::types::fx_pip_size;
 using finkit::types::g10_pairs;
 using finkit::types::get_convention;
 using finkit::types::string_to_currency;
@@ -122,11 +133,14 @@ using finkit::types::string_to_currency;
 /// the delivery month, then rounded down to the nearest month for TU and FV or the
 /// nearest quarter for TY, TN, US and WN. The product defaults to quarterly rounding.
 ///
-/// Returns the unrounded factor; CME publishes it to four decimals. Returns 0.0 if
-/// the bond has matured by `delivery_date`, since it cannot be delivered.
+/// Returns the unrounded factor. CME publishes it to four decimals and invoices on that,
+/// as `analyze_basket()` does. Returns 0.0 if the bond has matured by `delivery_date`,
+/// since it cannot be delivered. Throws if either date is unset.
 [[nodiscard]] auto
 conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& delivery_date,
                   TreasuryFuturesProduct product = TreasuryFuturesProduct::TY) -> double {
+    finkit::types::require_date(maturity, "Bond maturity");
+    finkit::types::require_date(delivery_date, "Delivery date");
     if (maturity <= delivery_date) {
         return 0.0;
     }
@@ -156,8 +170,14 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 
 /// Calculate gross basis
 /// Gross Basis = Clean Cash Price - (Futures Price x Conversion Factor)
+/// Throws if any of the three is not positive and finite.
 [[nodiscard]] auto gross_basis(const Bond& bond, const FuturesContract& futures,
                                double cf) -> double {
+    finkit::types::require_price(bond.clean_price, "Bond clean price");
+    finkit::types::require_price(futures.price, "Futures price");
+    if (!finkit::types::is_valid_price(cf)) {
+        throw std::invalid_argument("Conversion factor must be positive and finite");
+    }
     return bond.clean_price - futures.price * cf;
 }
 
@@ -168,6 +188,7 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 
 /// Accrued interest per 100 face on `date`, from the bond's coupon schedule
 [[nodiscard]] auto accrued_interest_at(const Bond& bond, const ql::Date& date) -> double {
+    finkit::types::require_date(date, "Accrual date");
     return finkit::types::make_treasury_bond(bond.coupon, bond.maturity, bond.issue_date,
                                              bond.first_coupon_date, date)
         .accruedAmount(date);
@@ -180,6 +201,8 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 [[nodiscard]] auto interim_coupon_income(const Bond& bond, const ql::Date& settle_date,
                                          const ql::Date& delivery_date,
                                          double reinvestment_rate = 0.0) -> double {
+    finkit::types::require_date(settle_date, "Settlement date");
+    finkit::types::require_date(delivery_date, "Delivery date");
     const auto coupons = detail::interim_coupons(bond, settle_date, delivery_date);
     return coupons.amount + reinvestment_rate * coupons.amount_yrs;
 }
@@ -193,20 +216,25 @@ conversion_factor(double coupon, const ql::Date& maturity, const ql::Date& deliv
 ///   r = (I + sum(C_i) - P) / (P x d/360 - sum(C_i x d_i/360))
 ///
 /// where I = Futures x CF + Accrued at delivery is the invoice price. It depends on no
-/// external repo rate. Accrued at delivery is derived from the bond's schedule unless
-/// supplied; the coupons always are, since their timing matters. Returns 0.0 when delivery
-/// is not after settlement or the prices cannot define a rate (non-finite, or a
-/// non-positive purchase price).
+/// external repo rate. P is the clean price plus accrued from the bond's schedule; its
+/// `accrued_interest` and `dirty_price` are ignored. Accrued at delivery is also derived
+/// from the schedule unless supplied; the coupons always are, since their timing matters.
+/// Returns 0.0 when delivery is not after settlement or the prices cannot define a rate (the
+/// clean price, futures price or factor is not positive and finite). Throws if a date is
+/// unset.
 [[nodiscard]] auto
 implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
                   const ql::Date& settle_date, const ql::Date& delivery_date,
                   optional<double> accrued_at_delivery = std::nullopt) -> double {
+    finkit::types::require_date(settle_date, "Settlement date");
+    finkit::types::require_date(delivery_date, "Delivery date");
     const auto days = delivery_date - settle_date;
-    const double purchase_price = bond.full_price();
-    if (!(days > 0 && detail::is_positive_finite(purchase_price))) {
+    if (days <= 0 || !finkit::types::is_valid_price(bond.clean_price) ||
+        !finkit::types::is_valid_price(futures.price) || !finkit::types::is_valid_price(cf)) {
         return 0.0;
     }
 
+    const double purchase_price = detail::purchase_price(bond, settle_date);
     const auto coupons = detail::interim_coupons(bond, settle_date, delivery_date);
     const double financed = purchase_price * static_cast<double>(days) / 360.0 - coupons.amount_yrs;
     const double accrued =
@@ -225,10 +253,15 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
 /// Positive when the position earns more than it costs to finance, so that
 /// net basis = gross basis - carry. Accrued at delivery and interim coupons
 /// (reinvested at `repo_rate`) are derived from the bond's schedule unless supplied.
+/// Accrued at settlement always is: the bond's `accrued_interest` and `dirty_price` are
+/// ignored. Throws if a date is unset or the clean price is not positive and finite.
 [[nodiscard]] auto carry_cost(const Bond& bond, double repo_rate, const ql::Date& settle_date,
                               const ql::Date& delivery_date,
                               optional<double> interim_coupons = std::nullopt,
                               optional<double> accrued_at_delivery = std::nullopt) -> double {
+    finkit::types::require_date(settle_date, "Settlement date");
+    finkit::types::require_date(delivery_date, "Delivery date");
+    finkit::types::require_price(bond.clean_price, "Bond clean price");
     const auto days = delivery_date - settle_date;
     if (days <= 0) {
         return 0.0;
@@ -240,20 +273,23 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
                                ? *interim_coupons
                                : interim_coupon_income(bond, settle_date, delivery_date, repo_rate);
 
-    // Take settlement accrued from the financed price, so a cached dirty price that
-    // disagrees with accrued_interest cannot break the no-arbitrage identity
-    const double accrued_at_settle = bond.full_price() - bond.clean_price;
-    const double financing = bond.full_price() * repo_rate * static_cast<double>(days) / 360.0;
+    const double purchase_price = detail::purchase_price(bond, settle_date);
+    const double accrued_at_settle = purchase_price - bond.clean_price;
+    const double financing = purchase_price * repo_rate * static_cast<double>(days) / 360.0;
 
     return (accrued - accrued_at_settle + coupons) - financing;
 }
 
 /// Analyze a deliverable basket for a futures contract
 ///
-/// Assumes delivery on the first delivery day, or on `settle_date` if later. Bonds
-/// that cannot be analyzed (matured by delivery, or without a positive finite price) are
-/// listed in `skipped_cusips` and left out of the ranking and summary statistics. Without
-/// a positive finite futures price that is every bond.
+/// Assumes delivery on the first delivery day, or on `settle_date` if later. Invoices use
+/// the conversion factor rounded to four decimals, as CME does. Accrued interest comes from
+/// each bond's schedule; `accrued_interest` and a cached `dirty_price` are ignored.
+///
+/// Bonds that cannot be analyzed (matured by delivery, or without a positive finite clean
+/// price) are listed in `skipped_cusips` and left out of the ranking and summary statistics.
+/// That is every bond without a positive finite futures price, a first delivery date and a
+/// settlement date.
 [[nodiscard]] auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
                                   const ql::Date& settle_date,
                                   double repo_rate) -> DeliverableBasket {
@@ -264,8 +300,12 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
     basket.repo_rate = repo_rate;
     basket.bonds.reserve(bonds.size());
 
-    if (!detail::is_positive_finite(futures.price)) {
-        spdlog::warn("Skipping {} basket: unusable futures price {}", futures.code, futures.price);
+    try {
+        finkit::types::require_date(settle_date, "Settlement date");
+        finkit::types::require_date(futures.first_delivery, "First delivery date");
+        finkit::types::require_price(futures.price, "Futures price");
+    } catch (const std::invalid_argument& e) {
+        spdlog::warn("Skipping {} basket: {}", futures.code, e.what());
         for (const auto& bond : bonds) {
             basket.skipped_cusips.push_back(bond.cusip);
         }
@@ -280,17 +320,14 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
                 throw std::invalid_argument("bond matures on or before delivery");
             }
             // An unpriced bond would look infinitely cheap and win the ranking
-            if (!detail::is_positive_finite(bond.clean_price) ||
-                !detail::is_positive_finite(bond.full_price())) {
-                throw std::invalid_argument("bond has no positive finite price");
-            }
+            finkit::types::require_price(bond.clean_price, "Bond clean price");
 
             BasisResult result;
             result.cusip = bond.cusip;
             result.futures_code = futures.code;
 
-            result.conversion_factor = conversion_factor(bond.coupon, bond.maturity,
-                                                         futures.first_delivery, futures.product);
+            result.conversion_factor = detail::published_factor(conversion_factor(
+                bond.coupon, bond.maturity, futures.first_delivery, futures.product));
 
             const double accrued_at_delivery = accrued_interest_at(bond, delivery_date);
             result.invoice_price = futures.price * result.conversion_factor + accrued_at_delivery;
@@ -369,8 +406,10 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
 ///
 /// Bid rates are what a lender earns and ask rates what a borrower pays. Returns
 /// `is_valid == false` with zero measures when the inputs cannot define a basis:
-/// - a non-positive tenor,
-/// - a non-finite or crossed (bid > ask) quote, or a non-positive FX quote,
+/// - an unset date or a non-positive tenor,
+/// - a quote that is not finite with bid <= mid <= ask, or a non-positive FX quote. A mid
+///   alone is not enough: an unset bid and ask would read as free funding. A rate quoted
+///   0.0 on all three sides is taken as a real 0%,
 /// - a base rate with 1 + r x t <= 0,
 /// - a forward or rate in a different currency from the spot's.
 [[nodiscard]] auto calculate_cip_basis(const FXSpot& spot, const FXForward& forward,
@@ -389,8 +428,9 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
             rate.day_count.empty() ? get_convention(currency).day_count : rate.day_count;
         return day_count.yearFraction(spot.spot_date, forward.value_date);
     };
-    const double t_base = year_fraction(rate_base, spot.base);
-    const double t_quote = year_fraction(rate_quote, spot.quote);
+    const bool dates_set = spot.spot_date != ql::Date() && forward.value_date != ql::Date();
+    const double t_base = dates_set ? year_fraction(rate_base, spot.base) : 0.0;
+    const double t_quote = dates_set ? year_fraction(rate_quote, spot.quote) : 0.0;
     result.year_fraction = t_quote;
 
     result.fx_spot = spot.mid;
@@ -405,8 +445,8 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
     const bool currencies_match = forward.base == spot.base && forward.quote == spot.quote &&
                                   rate_base.currency == spot.base &&
                                   rate_quote.currency == spot.quote;
-    const bool quotes_usable = detail::is_valid_fx_quote(spot.mid, spot.bid, spot.ask) &&
-                               detail::is_valid_fx_quote(forward.outright_mid, forward.outright_bid,
+    const bool quotes_usable = detail::is_valid_fx_quote(spot.bid, spot.mid, spot.ask) &&
+                               detail::is_valid_fx_quote(forward.outright_bid, forward.outright_mid,
                                                          forward.outright_ask) &&
                                detail::is_valid_rate_quote(rate_base) &&
                                detail::is_valid_rate_quote(rate_quote);
@@ -459,6 +499,9 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
 }
 
 /// Calculate CIP basis from FX swap
+///
+/// `forward_points` are in pips of the pair as quoted (see `fx_pip_size`). The swap carries
+/// no bid or ask, so the only transaction costs are those in the rates.
 [[nodiscard]] auto calculate_cip_basis(const FXSwap& swap, const InterestRate& rate_base,
                                        const InterestRate& rate_quote) -> CIPBasisResult {
 
@@ -474,7 +517,9 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
     FXForward forward;
     forward.base = swap.base;
     forward.quote = swap.quote;
-    forward.outright_mid = swap.spot_rate + swap.forward_points;
+    forward.tenor = swap.tenor;
+    forward.outright_mid =
+        swap.spot_rate + swap.forward_points * fx_pip_size(swap.base, swap.quote);
     forward.outright_bid = forward.outright_mid;
     forward.outright_ask = forward.outright_mid;
     forward.value_date = swap.far_date;
@@ -501,7 +546,7 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
 
 /// Analyze CIP basis across all G10 USD pairs for a given tenor
 /// Pairs with missing or unusable quotes (see `calculate_cip_basis`) are left out of the
-/// snapshot
+/// snapshot. That is every pair if `usd_rate` is for another tenor.
 [[nodiscard]] auto analyze_g10_basis(const ql::Date& as_of, const string& tenor,
                                      const vector<FXSpot>& spots, const vector<FXForward>& forwards,
                                      const vector<InterestRate>& rates,
@@ -510,6 +555,12 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
     G10BasisSnapshot snapshot;
     snapshot.as_of = as_of;
     snapshot.tenor = tenor;
+
+    if (usd_rate.tenor != tenor) {
+        spdlog::warn("Skipping {} CIP basis: the USD rate is for tenor '{}'", tenor,
+                     usd_rate.tenor);
+        return snapshot;
+    }
 
     for (const auto& [base_ccy, quote_ccy] : g10_pairs()) {
         // Find matching spot

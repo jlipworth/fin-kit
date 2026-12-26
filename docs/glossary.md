@@ -30,7 +30,7 @@ The difference between a cash bond price and the equivalent futures price. See g
 One hundredth of one percent (0.01%). Used for quoting interest rates and spreads. 100 bps = 1%.
 
 **BNOC (Basis Net of Carry)**
-Another term for net basis. Gross basis minus the cost of carry to delivery.
+Another term for net basis. Gross basis minus the carry to delivery.
 
 **Bootstrapping**
 Iterative process to construct a yield curve from market instruments. Each instrument adds a pillar point, solving for the discount factor that reprices it exactly.
@@ -38,7 +38,7 @@ Iterative process to construct a yield curve from market instruments. Each instr
 ## C
 
 **Carry**
-The cost or benefit of holding a position over time. For bonds: financing cost minus coupon income received.
+The benefit (or, if negative, cost) of holding a position over time. For bonds: coupon income minus financing cost.
 
 **CIP (Covered Interest Parity)**
 The theoretical relationship between spot and forward FX rates and interest rate differentials. CIP basis measures deviations from this parity.
@@ -47,7 +47,7 @@ The theoretical relationship between spot and forward FX rates and interest rate
 The quoted bond price excluding accrued interest. What you see on a trading screen.
 
 **Conversion Factor (CF)**
-A multiplier that adjusts bond prices for delivery into futures contracts. CME calculates this assuming a 6% yield.
+A multiplier that adjusts bond prices for delivery into futures contracts. CME calculates this assuming a 6% yield and publishes it to four decimals, which is what the invoice uses.
 
 **Convexity**
 The second-order sensitivity of bond price to yield changes. Measures the curvature of the price-yield relationship.
@@ -86,7 +86,7 @@ A smoothing technique where recent observations have exponentially higher weight
 The Fed committee that sets US monetary policy. Meeting dates create discontinuities in short-term rate curves.
 
 **Forward Points**
-The difference between a forward FX rate and the spot rate, quoted in pips.
+The difference between a forward FX rate and the spot rate, quoted in pips of the pair (see Pip).
 
 **Forward Rate**
 The interest rate for a future period implied by current rates. Can be extracted from the yield curve.
@@ -145,7 +145,7 @@ A swap where one leg pays a fixed rate and the other pays the compounded overnig
 ## P
 
 **Pip**
-The smallest price increment in FX. Usually 0.0001, but 0.01 for JPY pairs.
+The standard unit for FX price changes and forward points. Usually 0.0001, and 0.01 for pairs quoted in yen (USDJPY). With yen as the base (JPYUSD, as fin-kit quotes it) it is 0.000001.
 
 **Profit Factor**
 The ratio of gross profits to gross losses. Values above 1 indicate profitable trading.
@@ -164,7 +164,7 @@ Swiss Average Rate Overnight. The overnight index for CHF OIS curves.
 Risk-adjusted return: (portfolio return - risk-free rate) / portfolio volatility. Higher is better, typically annualized.
 
 **SOFR (Secured Overnight Financing Rate)**
-The USD overnight rate based on Treasury repo transactions. Published by the NY Fed, it replaced LIBOR for USD.
+The USD overnight rate based on Treasury repo transactions. Published by the NY Fed on the business day after the one it applies to, it replaced LIBOR for USD.
 
 **SONIA**
 Sterling Overnight Index Average. The overnight index for GBP OIS curves.

@@ -41,6 +41,12 @@ Since the LIBOR transition, SOFR (Secured Overnight Financing Rate) is the prima
 - Settle to compounded SOFR
 - Reference period: IMM dates (3rd Wednesday to 3rd Wednesday)
 
+### Fixings Known at Settlement
+
+A contract already in its reference period has some of its daily rates realized. Only fixings
+before the settlement date count. SOFR for a given day is published the next business day, so
+using the settlement date's own fixing would be look-ahead in a backtest.
+
 ## Bootstrap Algorithm
 
 The algorithm works iteratively:
@@ -79,14 +85,15 @@ fin-kit supports several interpolation methods:
 | Cubic | Cubic spline |
 | MonotonicCubic | Shape-preserving cubic |
 
-LogLinear on discount factors is equivalent to linear interpolation on continuously compounded zero rates.
+LogLinear on discount factors makes the forward rate constant between pillars (piecewise-flat forwards). It is not the same as linear interpolation of zero rates: `r x t` is linear in `t`, not `r`.
 
 ## Implementation in fin-kit
 
 ### Building a SOFR Curve
 
 ```cpp
-#include <finkit.bootstrap>
+import finkit.bootstrap;
+import finkit.types;
 
 // Gather market data (illustrative pseudocode — these loaders are not
 // implemented; query the tables via DataStore::query()/execute() directly)
@@ -131,6 +138,11 @@ The bootstrap module supports G10 currencies via `bootstrap_ois_curve()`:
 | GBP | SONIA | ACT/365 |
 | JPY | TONAR | ACT/365 |
 | CHF | SARON | ACT/360 |
+| AUD | AONIA | ACT/365 |
+| CAD | CORRA | ACT/365 |
+| NZD | NZONIA | ACT/365 |
+| NOK | NOWA | ACT/365 |
+| SEK | SWESTR | ACT/360 |
 
 ## Further Reading
 

@@ -7,7 +7,7 @@
 /// - finkit.valuation:bond - Bond pricing, yields, duration, relative value
 /// - finkit.valuation:swap - OIS swap pricing, par rates, DV01
 ///
-/// @see docs/modules/valuation.md for documentation
+/// @see docs/architecture.md for how it fits with the other modules
 
 module;
 

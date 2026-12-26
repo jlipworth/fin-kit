@@ -262,6 +262,113 @@ TEST(FedProbabilityTest, MismatchedInputsReturnCurrentRate) {
     EXPECT_EQ(result.total_expected_cuts_by_year_end, 0.0);
 }
 
+TEST(FedProbabilityTest, LateMeetingReadsTheNextMonthContract) {
+    // 30 July 2025: one day of July settles at the new rate, all of August does. July is quoted
+    // flat at 4.33% and August at 4.08%: a full 25bp cut.
+    const ql::Date meeting(30, ql::July, 2025);
+    const ql::Date valuation(1, ql::July, 2025);
+    const auto result = calculate_fed_probability(95.67, meeting, 0.0433, valuation, 95.92);
+    ASSERT_TRUE(result.success) << result.error_message;
+    EXPECT_NEAR(result.implied_rate_post, 0.0408, 1e-12);
+    EXPECT_NEAR(result.expected_move_bps, -25.0, 1e-8);
+    EXPECT_EQ(result.lower_move_bps, -25);
+    EXPECT_NEAR(result.prob_lower, 1.0, 1e-8);
+
+    // Half a basis point in the July price is no longer multiplied by 31
+    const auto bumped = calculate_fed_probability(95.675, meeting, 0.0433, valuation, 95.92);
+    EXPECT_DOUBLE_EQ(bumped.implied_rate_post, result.implied_rate_post);
+    // The meeting month's own price is not needed
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_TRUE(calculate_fed_probability(nan, meeting, 0.0433, valuation, 95.92).success);
+    // A supplied but unusable price is an error, not a reason to fall back silently
+    EXPECT_FALSE(calculate_fed_probability(95.67, meeting, 0.0433, valuation, 0.0).success);
+}
+
+TEST(FedProbabilityTest, ImplausiblePostMeetingRatesFail) {
+    const auto expect_failure = [](const FedProbabilityResult& result, double current) {
+        EXPECT_FALSE(result.success);
+        EXPECT_FALSE(result.error_message.empty());
+        EXPECT_DOUBLE_EQ(result.implied_rate_post, current);
+        EXPECT_EQ(result.expected_move_bps, 0.0);
+        EXPECT_EQ(result.prob_lower + result.prob_upper, 0.0);
+    };
+    const ql::Date late(30, ql::January, 2025);
+    // January at 5.00% with 30 of 31 days at 4.33% leaves 25.1% for the last day
+    expect_failure(calculate_fed_probability(95.0, late, 0.0433, settle_january()), 0.0433);
+    // 4.00% leaves -5.9%
+    expect_failure(calculate_fed_probability(96.0, late, 0.0433, settle_january()), 0.0433);
+    // Outside the plausible range for any rate: 20% to 65%
+    expect_failure(calculate_fed_probability(78.5, late, 0.20, settle_january()), 0.20);
+    // High-rate regimes and large moves still work: 14% to 15%
+    const auto high =
+        calculate_fed_probability(fed_funds_price(0.14, 0.15, 15, 31),
+                                  ql::Date(15, ql::January, 2025), 0.14, settle_january());
+    EXPECT_TRUE(high.success) << high.error_message;
+    EXPECT_NEAR(high.expected_move_bps, 100.0, 1e-8);
+}
+
+TEST(FedProbabilityTest, PastAndUndatedMeetingsFail) {
+    const ql::Date meeting(29, ql::January, 2025);
+    const auto past =
+        calculate_fed_probability(95.6, meeting, 0.0433, ql::Date(30, ql::January, 2025));
+    EXPECT_FALSE(past.success);
+    EXPECT_EQ(past.expected_move_bps, 0.0);
+    EXPECT_DOUBLE_EQ(past.implied_rate_post, 0.0433);
+    // The decision comes in the afternoon: a meeting ending today is still ahead
+    EXPECT_TRUE(calculate_fed_probability(95.67, meeting, 0.0433, meeting).success);
+
+    EXPECT_FALSE(calculate_fed_probability(95.67, ql::Date(), 0.0433, settle_january()).success);
+    EXPECT_FALSE(calculate_fed_probability(95.67, meeting, 0.0433, ql::Date()).success);
+    const auto undated = calculate_cumulative_fed_probabilities(
+        {95.67, 95.67}, {{meeting, true, std::nullopt}, {ql::Date(), true, std::nullopt}}, 0.0433,
+        ql::Date(), {95.92, 95.92});
+    ASSERT_EQ(undated.by_meeting.size(), 2U);
+    EXPECT_FALSE(undated.by_meeting[0].success || undated.by_meeting[1].success);
+    EXPECT_EQ(undated.total_expected_cuts_by_year_end, 0.0);
+}
+
+TEST(FedProbabilityTest, CumulativeIgnoresPastMeetings) {
+    const std::vector<FOMCMeeting> meetings = {
+        {ql::Date(29, ql::January, 2025), true, std::nullopt},
+        {ql::Date(19, ql::March, 2025), true, std::nullopt}};
+    const auto result =
+        calculate_cumulative_fed_probabilities({95.70, fed_funds_price(0.045, 0.0425, 19, 31)},
+                                               meetings, 0.045, ql::Date(3, ql::February, 2025));
+    ASSERT_EQ(result.by_meeting.size(), 2U);
+    EXPECT_FALSE(result.by_meeting[0].success);
+    EXPECT_TRUE(result.by_meeting[1].success);
+    EXPECT_NEAR(result.total_expected_cuts_by_year_end, 1.0, 1e-8);
+    EXPECT_NEAR(result.implied_terminal_rate, 0.0425, 1e-10);
+}
+
+TEST(FedProbabilityTest, CumulativeSkipsNextMonthContractsThatSpanAMeeting) {
+    // May holds, June cuts 25bp. June's contract averages both sides of its own meeting, so it
+    // would show a 10bp cut in May. August has no meeting, so it settles July cleanly.
+    const std::vector<FOMCMeeting> meetings = {{ql::Date(7, ql::May, 2025), true, std::nullopt},
+                                               {ql::Date(18, ql::June, 2025), true, std::nullopt},
+                                               {ql::Date(30, ql::July, 2025), true, std::nullopt}};
+    const double may = fed_funds_price(0.0433, 0.0433, 7, 31);
+    const double june = fed_funds_price(0.0433, 0.0408, 18, 30);
+    const double july = fed_funds_price(0.0408, 0.0383, 30, 31);
+    const double august = 100.0 - 3.83;
+    const auto result =
+        calculate_cumulative_fed_probabilities({may, june, july + 0.005}, meetings, 0.0433,
+                                               ql::Date(1, ql::May, 2025), {june, july, august});
+    ASSERT_EQ(result.by_meeting.size(), 3U);
+    EXPECT_NEAR(result.by_meeting[0].expected_move_bps, 0.0, 1e-8);
+    EXPECT_NEAR(result.by_meeting[1].expected_move_bps, -25.0, 1e-8);
+    EXPECT_NEAR(result.by_meeting[2].expected_move_bps, -25.0, 1e-8);
+    EXPECT_NEAR(result.total_expected_cuts_by_year_end, 2.0, 1e-8);
+}
+
+TEST(FedProbabilityTest, FuturesPriceConversionRejectsMissingPrices) {
+    EXPECT_NEAR(implied_rate_from_ff_futures(95.67), 0.0433, 1e-15);
+    EXPECT_NEAR(implied_rate_from_ff_futures(100.25), -0.0025, 1e-15);
+    for (const double price : {0.0, 4.33, std::numeric_limits<double>::quiet_NaN()}) {
+        EXPECT_THROW((void)implied_rate_from_ff_futures(price), std::invalid_argument) << price;
+    }
+}
+
 TEST(ParseTenorTest, AcceptsSingleUnitTenors) {
     EXPECT_EQ(parse_tenor("7D"), ql::Period(7, ql::Days));
     EXPECT_EQ(parse_tenor("2w"), ql::Period(2, ql::Weeks));
@@ -470,6 +577,142 @@ TEST(SOFRBootstrapTest, LeavesGlobalFixingsUntouched) {
     ql::IndexManager::instance().clearHistories();
 }
 
+// SR3 from 19 Feb to 21 May 2025, seen from 3 March, with its realized fixings at 4.30%
+auto accruing_sr3() -> SOFRFuture {
+    return make_future(SOFRFuturesType::SR3, 95.70, ql::Date(19, ql::February, 2025),
+                       ql::Date(21, ql::May, 2025));
+}
+
+auto fixings_between(const ql::Date& start, const ql::Date& end) -> std::vector<SOFRFixing> {
+    std::vector<SOFRFixing> fixings;
+    const ql::Calendar calendar = ql::UnitedStates(ql::UnitedStates::SOFR);
+    for (ql::Date d = start; d < end; d = calendar.advance(d, 1, ql::Days)) {
+        fixings.push_back({d, 0.0430});
+    }
+    return fixings;
+}
+
+TEST(SOFRBootstrapTest, FixingsFromSettlementOnAreNotUsed) {
+    // SOFR for 3 March is published on 4 March, so a curve settling on the 3rd cannot know it
+    const auto known = fixings_between(ql::Date(19, ql::February, 2025), settle);
+    const auto reference = bootstrap_sofr_curve(known, {accruing_sr3()}, {}, settle);
+    ASSERT_TRUE(reference.success) << reference.error_message;
+
+    ql::Sofr sofr;
+    for (const auto& fixing : known) {
+        sofr.addFixing(fixing.fixing_date, fixing.rate);
+    }
+    sofr.addFixing(settle, 0.06);
+    sofr.addFixing(settle + 1, 0.07);
+    const auto stored = sofr.timeSeries().size();
+    const auto expect_untouched = [&] {
+        EXPECT_EQ(sofr.timeSeries().size(), stored);
+        EXPECT_DOUBLE_EQ(sofr.timeSeries()[settle], 0.06);
+        EXPECT_DOUBLE_EQ(sofr.timeSeries()[settle + 1], 0.07);
+    };
+    // With and without the caller supplying fixings of its own
+    for (const auto& fixings : {std::vector<SOFRFixing>{}, known}) {
+        const auto result = bootstrap_sofr_curve(fixings, {accruing_sr3()}, {}, settle);
+        EXPECT_TRUE(result.success) << result.error_message;
+        ASSERT_EQ(result.zero_rates.size(), reference.zero_rates.size());
+        EXPECT_DOUBLE_EQ(result.zero_rates.back(), reference.zero_rates.back());
+        expect_untouched();
+    }
+    // Restored when the bootstrap fails too
+    EXPECT_FALSE(
+        bootstrap_sofr_curve({}, {accruing_sr3()}, make_quotes({{"bad", 0.04}}), settle).success);
+    expect_untouched();
+    ql::IndexManager::instance().clearHistories();
+}
+
+TEST(SOFRBootstrapTest, FullyRealizedContractsAreRejected) {
+    // On Saturday 31 May the last May fixing (Friday's) is already in: nothing left to solve for
+    const ql::Date saturday(31, ql::May, 2025);
+    const auto may = make_future(SOFRFuturesType::SR1, 95.70, ql::Date(1, ql::May, 2025),
+                                 ql::Date(1, ql::June, 2025));
+    const auto result = bootstrap_sofr_curve(fixings_between(ql::Date(1, ql::May, 2025), saturday),
+                                             {may}, {}, saturday);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.curve, nullptr);
+    // One unknown day is enough
+    const ql::Date friday(30, ql::May, 2025);
+    const auto last_day = bootstrap_sofr_curve(fixings_between(ql::Date(1, ql::May, 2025), friday),
+                                               {may}, {}, friday);
+    EXPECT_TRUE(last_day.success) << last_day.error_message;
+}
+
+TEST(SOFRBootstrapTest, ImplausibleSolutionsAreRejected) {
+    // 8% is a plausible average, but with 29 of 31 days fixed at 4.3% the last fixing would
+    // have to be 61.7%
+    const ql::Date friday(30, ql::May, 2025);
+    const auto may = make_future(SOFRFuturesType::SR1, 92.0, ql::Date(1, ql::May, 2025),
+                                 ql::Date(1, ql::June, 2025));
+    const auto result = bootstrap_sofr_curve(fixings_between(ql::Date(1, ql::May, 2025), friday),
+                                             {may}, {}, friday);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.zero_rates.empty());
+}
+
+TEST(SOFRBootstrapTest, RejectsMissingAndImplausibleQuotes) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const ql::Date start(19, ql::March, 2025);
+    const ql::Date end(18, ql::June, 2025);
+    const auto future = make_future(SOFRFuturesType::SR3, 95.75, start, end);
+    const auto expect_rejected = [&](const SOFRFuture& bad, const std::string& what) {
+        const auto result = bootstrap_sofr_curve({}, {bad}, {}, settle);
+        EXPECT_FALSE(result.success) << what;
+        EXPECT_FALSE(result.error_message.empty()) << what;
+        EXPECT_EQ(result.curve, nullptr) << what;
+    };
+    ASSERT_TRUE(bootstrap_sofr_curve({}, {future}, {}, settle).success);
+    // 0.0 is a missing price and 4.3 a rate passed as one
+    for (const double price : {0.0, 4.3, -95.0, nan}) {
+        auto bad = future;
+        bad.price = price;
+        expect_rejected(bad, "price " + std::to_string(price));
+    }
+    auto bad = future;
+    bad.convexity_adj = 5.0; // Basis points instead of a decimal
+    expect_rejected(bad, "convexity");
+    bad = future;
+    bad.reference_start = ql::Date();
+    expect_rejected(bad, "start");
+    bad = future;
+    bad.reference_end = ql::Date();
+    expect_rejected(bad, "end");
+    bad = future;
+    std::swap(bad.reference_start, bad.reference_end);
+    expect_rejected(bad, "reversed");
+
+    EXPECT_FALSE(bootstrap_sofr_curve({}, {future}, {}, ql::Date()).success);
+    EXPECT_FALSE(bootstrap_sofr_curve({{ql::Date(), 0.043}}, {future}, {}, settle).success);
+    // 4.3 is a percentage passed as a decimal
+    EXPECT_FALSE(
+        bootstrap_sofr_curve({{ql::Date(28, ql::February, 2025), 4.3}}, {future}, {}, settle)
+            .success);
+    EXPECT_FALSE(bootstrap_sofr_curve({}, {}, make_quotes({{"1Y", 4.3}}), settle).success);
+    EXPECT_FALSE(bootstrap_ois_curve(make_quotes({{"1Y", 4.3}}), Currency::EUR, ql::Actual360(),
+                                     ql::Calendar(), settle)
+                     .success);
+    EXPECT_FALSE(bootstrap_ois_curve(make_quotes({{"1Y", 0.03}}), Currency::EUR, ql::Actual360(),
+                                     ql::Calendar(), ql::Date())
+                     .success);
+}
+
+TEST(SOFRBootstrapTest, AcceptsNegativeAndHighRates) {
+    const ql::Date start(19, ql::March, 2025);
+    const ql::Date end(18, ql::June, 2025);
+    for (const double rate : {-0.0075, 0.0, 0.20}) {
+        const auto futures = bootstrap_sofr_curve(
+            {}, {make_future(SOFRFuturesType::SR3, 100.0 * (1.0 - rate), start, end)}, {}, settle);
+        EXPECT_TRUE(futures.success) << rate << ": " << futures.error_message;
+        const auto swaps =
+            bootstrap_ois_curve(make_quotes({{"1Y", rate}, {"5Y", rate}, {"30Y", rate}}),
+                                Currency::EUR, ql::Actual360(), ql::Calendar(), settle);
+        EXPECT_TRUE(swaps.success) << rate << ": " << swaps.error_message;
+    }
+}
+
 TEST(SOFRBootstrapTest, ReportsErrors) {
     const auto empty = bootstrap_sofr_curve({}, {}, {}, settle);
     EXPECT_FALSE(empty.success);
@@ -499,6 +742,18 @@ TEST(OISBootstrapTest, OneYearSwapRepricesInClosedForm) {
                                             ql::Actual365Fixed(), ql::Calendar(), settle);
     ASSERT_TRUE(result.success) << result.error_message;
     EXPECT_NEAR(result.discount_factors.back(), 1.0 / 1.045, 1e-10);
+}
+
+TEST(OISBootstrapTest, SettleDateFixingIsNotUsed) {
+    // SONIA swaps start on the settlement date, whose fixing is published a day later
+    ql::Sonia sonia;
+    sonia.addFixing(settle, 0.20);
+    const auto result = bootstrap_ois_curve(make_quotes({{"1Y", 0.045}}), Currency::GBP,
+                                            ql::Actual365Fixed(), ql::Calendar(), settle);
+    ASSERT_TRUE(result.success) << result.error_message;
+    EXPECT_NEAR(result.discount_factors.back(), 1.0 / 1.045, 1e-10);
+    EXPECT_DOUBLE_EQ(sonia.timeSeries()[settle], 0.20);
+    ql::IndexManager::instance().clearHistories();
 }
 
 TEST(OISBootstrapTest, SupportsAllG10Currencies) {
