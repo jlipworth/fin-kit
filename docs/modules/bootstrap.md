@@ -40,6 +40,7 @@ The bootstrap fails, rather than returning a distorted curve, when:
 - a swap rate, a fixing, or the rate implied by a futures price (before or after
   `convexity_adj`) is not between -10% and 50%. A missing price of 0.0 implies 100%
 - every rate in a contract's reference period is already known at settlement
+- two swaps end on the same date. A swap that ends on the same date as a future is dropped
 - a solved zero rate is outside the same range, which happens when a nearly expired contract
   disagrees with its fixings
 
@@ -50,7 +51,8 @@ fixings. It ends at its last pillar and does not extrapolate. The exception is a
 SR1 month ending on a non-business day, where the curve extends to the next
 business day because the last overnight rate runs until then. For example, a curve
 ending with the May 2025 SR1 has its last pillar on Sunday 1 June and a
-`maxDate()` of Monday 2 June.
+`maxDate()` of Monday 2 June. If a later instrument follows such a month, the contract
+reprices only to within about 1bp, because that last rate belongs to the next segment.
 
 Both bootstrap functions report problems through `success` and `error_message`
 rather than throwing.
@@ -133,17 +135,23 @@ Returns `FedProbabilityResult` with:
 
 An exact 25bp multiple puts all the probability on the lower bracket.
 
+Pass the current effective fed funds rate (EFFR) as `current_target_rate`, not the midpoint or
+a bound of the FOMC's target range. Fed Funds futures settle on the average EFFR, which usually
+differs from the midpoint. With EFFR at 4.33% and no move priced, the 4.375% midpoint gives a
+45% chance of a cut.
+
 A new target takes effect the day after the meeting, so the contract for the following
 month settles entirely at the new rate. When `next_month_futures_price` is supplied and at most
-10 days of the month are left after the meeting, it is the only price used. Otherwise the post-meeting rate is backed out of the meeting month's own
-contract, which multiplies any noise in the price by `days in month / days left`. For a
-meeting on the 30th, half a basis point becomes 15.5bp. A meeting on the last day of the month
-fails without the next month's price.
+10 days of the month are left after the meeting, it is the only price used. Otherwise the
+post-meeting rate is backed out of the meeting month's own contract, which multiplies any noise
+in the price by `days in month / days left`. For a meeting on the 30th, half a basis point
+becomes 15.5bp. A meeting on the last day of the month fails without the next month's price.
 
-The price can always be supplied. When the following month has a meeting too, its average mixes
-two decisions, but scheduled meetings are about six weeks apart. That case therefore only
-follows a meeting with more than 10 days left, where the meeting month's own contract is
-reliable and is used instead.
+The price can normally be supplied every time. When the following month has a meeting too, its
+average mixes two decisions, but meetings are usually at least six weeks apart. That case then
+only follows a meeting with more than 10 days left, where the meeting month's own contract is
+reliable and is used instead. If two meetings are closer (20 September and 25 October 2006),
+leave the price out or use the cumulative function with both meetings.
 
 A result also fails when:
 - a date is unset or the meeting is before `valuation_date`. A meeting on that day counts as
@@ -168,9 +176,10 @@ auto calculate_cumulative_fed_probabilities(
 ```
 
 `next_month_futures_prices` is empty or parallel to `meetings`. A price for a month in which
-another of the `meetings` falls is never used. Each meeting starts from the rate implied after the previous one. A meeting that fails, including one before
-`valuation_date`, leaves the rate path and the totals unchanged, so `current_target_rate` must
-already reflect past meetings. The year-end totals cover meetings in the valuation date's calendar
+another of the `meetings` falls is never used. Each meeting starts from the rate implied after
+the previous one. A meeting that fails, including one before `valuation_date`, leaves the rate
+path and the totals unchanged, so `current_target_rate` (again the EFFR) must already reflect
+past meetings. The year-end totals cover meetings in the valuation date's calendar
 year; `implied_terminal_rate` covers all of them.
 
 ## Utilities

@@ -4,7 +4,7 @@ A command-line application for analyzing Treasury bond basis against futures con
 
 ## Overview
 
-The bond basis analyzer calculates:
+The bond basis analyzer will calculate:
 
 - **Gross Basis**: Cash price minus (futures price x conversion factor)
 - **Net Basis**: Gross basis minus carry
@@ -49,29 +49,10 @@ Before running, ensure the following tables are populated in TimescaleDB:
 
 See [Loading Market Data](../../docs/guides/loading-market-data.md) for details.
 
-## Example Output
+## Status
 
-```
-fin-kit bond basis analyzer
-
-Bond: 912810TM0 (4.375% Aug-53)
-  Clean Price: 98.500
-  Futures: USH4 @ 118.250
-  Conversion Factor: 0.8234
-  Gross Basis: 1.125 (36/32nds)
-  Net Basis: 0.875 (28/32nds)
-  Implied Repo: 5.42%
-  CTD: Yes
-
-Bond: 912810TS7 (4.125% Nov-53)
-  Clean Price: 96.750
-  Futures: USH4 @ 118.250
-  Conversion Factor: 0.8089
-  Gross Basis: 1.375 (44/32nds)
-  Net Basis: 1.125 (36/32nds)
-  Implied Repo: 5.18%
-  CTD: No
-```
+The app is a stub: it prints only its name. Until it is implemented, call `analyze_basket` from
+[`finkit.basis`](../../docs/modules/basis.md) directly.
 
 ## Key Insight
 

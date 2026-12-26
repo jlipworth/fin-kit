@@ -9,6 +9,7 @@ module;
 #include <map>
 #include <optional>
 #include <ql/quantlib.hpp>
+#include <set>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <string>
@@ -289,7 +290,8 @@ auto discount_factor(const ql::YieldTermStructure& curve, const ql::Date& date) 
 // ============================================================================
 
 /// Build SOFR curve from market instruments
-/// Instrument priority: SOFR fixing -> SR1/SR3 futures -> OIS swaps
+/// Instrument priority: SOFR fixing -> SR1/SR3 futures -> OIS swaps. A swap ending on the same
+/// date as a future is dropped.
 ///
 /// Futures are quoted by `price`; `convexity_adj` is the decimal futures-minus-forward
 /// rate. SR1 settles to the simple average of daily rates, SR3 to the compounded rate.
@@ -301,6 +303,8 @@ auto discount_factor(const ql::YieldTermStructure& curve, const ql::Date& date) 
 /// only. Later ones, supplied or stored, are ignored: SOFR for the settlement date is only
 /// published the next business day. The curve ends at its last pillar, or at the next business day
 /// after an SR1 month that ends on a non-business day, whose last overnight rate runs until then.
+/// If a later instrument follows such a month, that one rate comes from the next segment, and
+/// the contract reprices only to within about 1bp.
 [[nodiscard]] auto
 bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>& futures,
                      const vector<OISQuote>& swaps, const ql::Date& settle_date,
@@ -341,10 +345,19 @@ bootstrap_sofr_curve(const vector<SOFRFixing>& fixings, const vector<SOFRFuture>
         }
 
         // OIS swaps (long end)
+        std::set<ql::Date> futures_pillars;
+        for (const auto& helper : helpers) {
+            futures_pillars.insert(helper->pillarDate());
+        }
         for (const auto& swap : swaps) {
-            helpers.push_back(detail::make_ois_helper(swap.rate, parse_tenor(swap.tenor),
-                                                      convention.ois_settlement_days,
-                                                      convention.calendar, sofr));
+            auto helper =
+                detail::make_ois_helper(swap.rate, parse_tenor(swap.tenor),
+                                        convention.ois_settlement_days, convention.calendar, sofr);
+            if (futures_pillars.contains(helper->pillarDate())) {
+                spdlog::info("Dropping the {} swap: a future has the same pillar", swap.tenor);
+                continue;
+            }
+            helpers.push_back(std::move(helper));
         }
 
         if (helpers.empty()) {
@@ -451,7 +464,11 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
     return rate;
 }
 
-/// Calculate Fed probabilities from Fed Funds futures and the current target rate
+/// Calculate Fed probabilities from Fed Funds futures and the current rate
+///
+/// `current_target_rate` must be the current effective fed funds rate (EFFR), which is what the
+/// futures settle on. The midpoint or a bound of the FOMC's target range is not: with EFFR at
+/// 4.33%, passing the 4.375% midpoint reads as a 45% chance of a cut when none is priced.
 ///
 /// A new target takes effect the day after the meeting. The post-meeting rate comes from:
 /// - `next_month_futures_price` when supplied and at most 10 days of the month are left after
@@ -463,10 +480,12 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
 ///   30th. On the last day of the month nothing is left and the result has
 ///   `success == false`.
 ///
-/// The 10-day limit makes it safe to always pass the next month's price. Scheduled meetings
-/// are about six weeks apart, so a next month with its own meeting, whose average mixes two
-/// decisions, only follows a meeting with more days left (18 June and 30 July 2025, say). The
-/// meeting month's contract is well conditioned there.
+/// With the 10-day limit it is normally safe to pass the next month's price every time.
+/// Meetings are usually six weeks apart or more, so a next month with its own meeting, whose
+/// average mixes two decisions, only follows a meeting with more days left (18 June and 30 July
+/// 2025, say). The meeting month's contract is well conditioned there. Meetings five weeks apart
+/// can break this (20 September and 25 October 2006): leave the price out then, or use
+/// `calculate_cumulative_fed_probabilities` with both meetings.
 ///
 /// The result also has `success == false` if:
 /// - a date is unset, or the meeting is before `valuation_date` (the day itself is allowed:

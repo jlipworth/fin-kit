@@ -533,6 +533,24 @@ TEST(SOFRBootstrapTest, CombinesFuturesAndSwaps) {
     }
 }
 
+TEST(SOFRBootstrapTest, FuturesTakePriorityOverSwapsAtTheSamePillar) {
+    // Settling on 14 March 2025, the 1Y swap ends on the March 2026 IMM date, like the
+    // December 2025 SR3
+    const ql::Date today(14, ql::March, 2025);
+    const auto december = make_future(SOFRFuturesType::SR3, 96.2, ql::Date(17, ql::December, 2025),
+                                      ql::Date(18, ql::March, 2026));
+    const auto result =
+        bootstrap_sofr_curve({}, {december}, make_quotes({{"1Y", 0.0400}, {"2Y", 0.0385}}), today);
+    ASSERT_TRUE(result.success) << result.error_message;
+    ASSERT_EQ(result.pillar_dates.size(), 3U); // Settlement, the future and the 2Y swap
+    EXPECT_NEAR(forward_rate(*result.curve, december.reference_start, december.reference_end),
+                0.038, 1e-9);
+
+    // Two swaps with the same tenor are still a mistake
+    EXPECT_FALSE(
+        bootstrap_sofr_curve({}, {}, make_quotes({{"1Y", 0.0400}, {"1Y", 0.0385}}), today).success);
+}
+
 TEST(SOFRBootstrapTest, FixingsCanBeResupplied) {
     // A contract already accruing: needs history from 19 Feb, and the history can be revised
     const auto run = [](double fixing_rate) {

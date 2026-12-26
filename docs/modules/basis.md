@@ -90,8 +90,10 @@ Analyzes all deliverable bonds for a futures contract:
 Delivery is assumed on the first delivery day, or on `settle_date` if later.
 `repo_rate` drives carry and net basis, but not implied repo.
 
-Bonds that have matured by delivery, or whose clean price is not positive and finite,
-are listed in `skipped_cusips` and not ranked. If the futures price is not positive and
+Bonds that have matured by delivery, that fall outside the contract's `min_maturity_years` to
+`max_maturity_years`, or whose clean price is not positive and finite, are listed in
+`skipped_cusips` and not ranked. A maturity limit of 0.0 (the default) is not applied, so pass
+only deliverable bonds or set the limits. Limits on a note's original term are not checked. If the futures price is not positive and
 finite, or the settlement or first delivery date is unset, every bond is skipped and
 `ctd_cusip` is empty.
 
@@ -117,7 +119,9 @@ Returns `CIPBasisResult` with:
 - `is_valid` - False when the inputs cannot define a basis. All measures are then 0.0
 
 Each rate accrues on its own `day_count`, or on its currency's convention if that
-is empty.
+is empty. A rate read from a curve must use the same one: `forward_rate` defaults to ACT/360,
+which is wrong by about 6bp for currencies on ACT/365, such as GBP, AUD and NOK, unless you
+pass that day count to `forward_rate` or set it on the `InterestRate`.
 
 The `FXSwap` overload takes `forward_points` in pips of the pair as quoted (see
 `fx_pip_size` in [types.md](types.md)); for JPYUSD that is 0.000001. It assumes no FX

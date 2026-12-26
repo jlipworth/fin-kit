@@ -105,7 +105,9 @@ Unit tests in `tests/core/core_test.cpp` (new file) covering:
       ORDER BY meeting_date DESC LIMIT 1
    └─ mid_rate = (rate_upper + rate_lower) / 2
    └─ Convert to decimal: mid_rate / 100 (e.g., 4.375 → 0.04375)
-      (calculate_fed_probability expects decimal rates)
+      (for display only: the calculation needs the EFFR)
+   └─ Get the latest effective fed funds rate (EFFR) on or before the strip date, as a decimal
+      (Fed Funds futures settle on the EFFR, so the midpoint would bias every probability)
 
 3. Get next 8 FOMC meetings
    └─ SELECT meeting_date, has_presser FROM fomc_meetings
@@ -136,7 +138,7 @@ Unit tests in `tests/core/core_test.cpp` (new file) covering:
    └─ implied_rate is stored as percentage in TSDB (e.g., 3.6375 for 3.6375%)
    └─ Convert to futures price: price = 100.0 - implied_rate
       (calculate_fed_probability internally does: (100 - price) / 100 to get decimal rate)
-   └─ Pass mid_rate as decimal (step 2) as current_target_rate
+   └─ Pass the EFFR as decimal (step 2) as current_target_rate
    └─ Pass strip ts (step 4) as valuation_date
    └─ Call calculate_cumulative_fed_probabilities()
 
