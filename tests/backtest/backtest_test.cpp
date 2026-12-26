@@ -434,7 +434,7 @@ TEST(BacktestTest, PortfolioNavMatchesFullRevaluation) {
     }
 }
 
-TEST(BacktestTest, PortfolioNavRecoversAfterNanMark) {
+TEST(BacktestTest, PortfolioKeepsLastMarkThroughNanMark) {
     Portfolio portfolio(Currency::USD);
     portfolio.deposit(1000.0);
     StaticFXProvider fx;
@@ -442,7 +442,7 @@ TEST(BacktestTest, PortfolioNavRecoversAfterNanMark) {
     portfolio.apply_fill(
         Fill{.symbol = "AAA", .side = OrderSide::Buy, .quantity = 10.0, .price = 50.0});
     portfolio.mark_to_market("AAA", std::numeric_limits<double>::quiet_NaN(), ts);
-    EXPECT_TRUE(std::isnan(portfolio.nav(fx)));
+    EXPECT_DOUBLE_EQ(portfolio.nav(fx), 1000.0);
     portfolio.mark_to_market("AAA", 60.0, ts);
     EXPECT_DOUBLE_EQ(portfolio.nav(fx), 1100.0);
 }

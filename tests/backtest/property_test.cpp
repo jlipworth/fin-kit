@@ -11,12 +11,14 @@
 
 #include "../test_helpers.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <ql/quantlib.hpp>
 #include <random>
 #include <sstream>
@@ -635,6 +637,447 @@ TEST(PropertyTest, RealismBorrowCostInvariants) {
                    << "): no short occurred yet borrow_cost_paid=" << r.borrow_cost_paid;
         }
     }
+}
+
+// ============================================================================
+// Property 4 — Limits hold for every subset of working orders that may fill
+// ============================================================================
+
+const std::vector<std::string> kLimitSymbols = {"S0", "S1", "S2", "S3"};
+
+auto random_portfolio_limits(std::mt19937& gen) -> PortfolioLimits {
+    std::uniform_int_distribution<int> level_d(0, 8); // 0 = that limit is off
+    auto level = [&] {
+        return 5000.0 * level_d(gen);
+    };
+    return {.max_gross_exposure = 2.0 * level(),
+            .max_net_exposure = level(),
+            .max_long_exposure = level(),
+            .max_short_exposure = level()};
+}
+
+/// Exposures of a book whose every unit is worth 100.
+struct Exposures {
+    double gross{0.0}, net{0.0}, longs{0.0}, shorts{0.0};
+    void add(double quantity) {
+        const double value = 100.0 * quantity;
+        gross += std::abs(value);
+        net += value;
+        (value > 0.0 ? longs : shorts) += std::abs(value);
+    }
+    /// Name of the first limit exceeded, or "".
+    [[nodiscard]] auto breach(const PortfolioLimits& limits, bool check_net) const -> std::string {
+        auto over = [](double value, double limit) {
+            return limit > 0.0 && value > limit + 1e-6;
+        };
+        if (over(gross, limits.max_gross_exposure))
+            return "gross";
+        if (check_net && over(std::abs(net), limits.max_net_exposure))
+            return "net";
+        if (over(longs, limits.max_long_exposure))
+            return "long";
+        if (over(shorts, limits.max_short_exposure))
+            return "short";
+        return {};
+    }
+};
+
+/// Opens random positions on the first day, then submits a random set of resting
+/// orders on the second and records which were accepted.
+class RandomRestingOrders : public IStrategy {
+public:
+    RandomRestingOrders(uint32_t seed, bool hold_first) : gen_(seed), hold_first_(hold_first) {}
+    auto name() const -> std::string override { return "RandomResting"; }
+    auto id() const -> std::string override { return "random_resting"; }
+    void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
+        if (bar.symbol != kLimitSymbols.back()) {
+            return;
+        }
+        const int day = day_++;
+        std::uniform_int_distribution<int> qty_d(1, 200);
+        std::uniform_int_distribution<int> side_d(0, 1);
+        auto side = [&] {
+            return side_d(gen_) != 0 ? OrderSide::Sell : OrderSide::Buy;
+        };
+        if (day == 0 && hold_first_) {
+            for (const auto& symbol : kLimitSymbols) {
+                ctx.submit_order(make_market_order(symbol, side(), qty_d(gen_)));
+            }
+        } else if (day == 1) {
+            for (const auto& [symbol, pos] : ctx.portfolio.positions()) {
+                held[symbol] = pos.quantity;
+            }
+            std::uniform_int_distribution<size_t> sym_d(0, kLimitSymbols.size() - 1);
+            for (int i = 0; i < 9; ++i) {
+                const auto s = side();
+                auto order = make_limit_order(kLimitSymbols[sym_d(gen_)], s, qty_d(gen_),
+                                              s == OrderSide::Buy ? 1.0 : 1e4);
+                order.tif = TimeInForce::GTC;
+                ctx.submit_order(order);
+            }
+            accepted = ctx.get_open_orders(); // with the quantities actually granted
+        }
+    }
+    std::map<std::string, double> held;
+    std::vector<Order> accepted;
+
+private:
+    std::mt19937 gen_;
+    bool hold_first_;
+    int day_{0};
+};
+
+TEST(PropertyTest, NoSubsetOfFillsBreachesAPortfolioLimit) {
+    constexpr uint32_t kBaseSeed = 0x47A11CE5u;
+    for (int it = 0; it < 1500; ++it) {
+        const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
+        std::mt19937 gen(seed);
+        BacktestConfig config;
+        config.initial_capital = 1e7;
+        config.slippage_bps = 0.0;
+        config.risk.limits.portfolio = random_portfolio_limits(gen);
+        const auto& limits = config.risk.limits.portfolio;
+        auto feed = std::make_unique<InMemoryDataFeed>();
+        for (int d = 0; d < 2; ++d) {
+            for (const auto& s : kLimitSymbols) {
+                feed->add_bar(BarEvent{.symbol = s,
+                                       .timestamp = ts_plus_days(base_ts(), d),
+                                       .open = 100,
+                                       .high = 100,
+                                       .low = 100,
+                                       .close = 100});
+            }
+        }
+        BacktestEngine engine(config);
+        engine.set_data_feed(std::move(feed));
+        auto owned = std::make_unique<RandomRestingOrders>(seed ^ 0x9E3779B9u, it % 2 == 1);
+        auto* strategy = owned.get();
+        engine.add_strategy(std::move(owned));
+        engine.run();
+
+        const auto& orders = strategy->accepted;
+        for (uint32_t subset = 0; subset < (1u << orders.size()); ++subset) {
+            auto book = strategy->held;
+            // Closing is always allowed, even where it widens net exposure.
+            bool closes = false;
+            for (size_t i = 0; i < orders.size(); ++i) {
+                if ((subset >> i & 1u) != 0) {
+                    const double qty =
+                        orders[i].side == OrderSide::Buy ? orders[i].quantity : -orders[i].quantity;
+                    closes = closes || strategy->held[orders[i].symbol] * qty < 0.0;
+                    book[orders[i].symbol] += qty;
+                }
+            }
+            Exposures exposures;
+            for (const auto& [symbol, quantity] : book) {
+                exposures.add(quantity);
+            }
+            ASSERT_EQ(exposures.breach(limits, !closes), "")
+                << "iteration " << it << " (seed=" << seed << ") subset " << subset;
+        }
+    }
+}
+
+// ============================================================================
+// Property 5 — The same through real matching, protective stops included
+// ============================================================================
+
+/// Random market, limit, stop and stop-limit orders on every bar; checks the book
+/// (unit value 100) against `limits` after every batch.
+class RandomMixedOrders : public IStrategy {
+public:
+    RandomMixedOrders(uint32_t seed, PortfolioLimits limits) : gen_(seed), limits_(limits) {}
+    auto name() const -> std::string override { return "RandomMixed"; }
+    auto id() const -> std::string override { return "random_mixed"; }
+    void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
+        Exposures exposures;
+        for (const auto& [symbol, pos] : ctx.portfolio.positions()) {
+            exposures.add(pos.quantity);
+        }
+        if (breach.empty()) {
+            breach = exposures.breach(limits_, /*check_net=*/false);
+        }
+        std::uniform_int_distribution<int> percent(0, 99);
+        std::uniform_int_distribution<int> qty_d(1, 150);
+        if (percent(gen_) < 20) {
+            for (const auto& open : ctx.get_open_orders()) {
+                if (percent(gen_) < 30) {
+                    (void)ctx.cancel_order(open.id);
+                }
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            auto order =
+                make_market_order(bar.symbol, percent(gen_) < 50 ? OrderSide::Sell : OrderSide::Buy,
+                                  static_cast<double>(qty_d(gen_)));
+            const bool buy = order.side == OrderSide::Buy;
+            const int kind = percent(gen_);
+            if (kind < 45) { // stop family, 5 away from the market
+                order.type = kind < 30 ? OrderType::Stop : OrderType::StopLimit;
+                order.stop_price = buy ? 105.0 : 95.0;
+                order.limit_price = kind < 30 ? std::nullopt : std::optional{100.0};
+            } else if (kind < 75) { // half of these are marketable
+                order.type = OrderType::Limit;
+                order.limit_price = percent(gen_) < 50 ? 100.0 : (buy ? 90.0 : 110.0);
+            }
+            order.tif = percent(gen_) < 70 ? TimeInForce::GTC : TimeInForce::Day;
+            ctx.submit_order(order);
+        }
+    }
+    std::string breach;
+
+private:
+    std::mt19937 gen_;
+    PortfolioLimits limits_;
+};
+
+TEST(PropertyTest, LimitsHoldThroughMatchingWithStops) {
+    constexpr uint32_t kBaseSeed = 0x57095709u;
+    for (int it = 0; it < 400; ++it) {
+        const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
+        std::mt19937 gen(seed);
+        BacktestConfig config;
+        config.initial_capital = 1e7;
+        config.slippage_bps = 0.0;
+        config.risk.limits.portfolio = random_portfolio_limits(gen);
+        config.borrow["S0"].hard_to_borrow = true;
+        auto feed = std::make_unique<InMemoryDataFeed>();
+        std::uniform_int_distribution<int> range_d(0, 9);
+        for (int d = 0; d < 25; ++d) {
+            for (const auto& s : kLimitSymbols) {
+                feed->add_bar(BarEvent{.symbol = s,
+                                       .timestamp = ts_plus_days(base_ts(), d),
+                                       .open = 100.0,
+                                       .high = 100.0 + range_d(gen),
+                                       .low = 100.0 - range_d(gen),
+                                       .close = 100.0});
+            }
+        }
+        BacktestEngine engine(config);
+        engine.set_data_feed(std::move(feed));
+        auto owned =
+            std::make_unique<RandomMixedOrders>(seed ^ 0x9E3779B9u, config.risk.limits.portfolio);
+        auto* strategy = owned.get();
+        engine.add_strategy(std::move(owned));
+        engine.run();
+        ASSERT_EQ(strategy->breach, "") << "iteration " << it << " (seed=" << seed << ")";
+        const auto s0 = engine.get_portfolio().position("S0");
+        ASSERT_GE(s0 ? s0->quantity : 0.0, -1e-9) << "shorted a hard-to-borrow symbol, " << seed;
+    }
+}
+
+// ============================================================================
+// Property 6 — NAV is cash plus positions at the last close, NaN bars or not
+// ============================================================================
+
+/// Random orders with frictions; after every batch compares the engine's NAV with
+/// cash plus quantity times the last finite close.
+class NavAuditStrategy : public IStrategy {
+public:
+    explicit NavAuditStrategy(uint32_t seed) : orders_(seed, 0.5, /*allow_short=*/true) {}
+    auto name() const -> std::string override { return "NavAudit"; }
+    auto id() const -> std::string override { return "nav_audit"; }
+    void on_trading_day_start(const ql::Date& /*date*/, StrategyContext& /*ctx*/) override {}
+    void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
+        if (std::isfinite(bar.close)) {
+            closes_[bar.symbol] = bar.close;
+        }
+        orders_.on_bar(bar, ctx);
+        if (bar.symbol != "S3") { // the last bar of each batch
+            return;
+        }
+        const double cash = ctx.portfolio.cash(Currency::USD);
+        double expected = cash;
+        for (const auto& [symbol, pos] : ctx.portfolio.positions()) {
+            expected += pos.is_flat() ? 0.0 : pos.quantity * closes_.at(symbol);
+        }
+        const double nav = ctx.portfolio.nav(ctx.fx);
+        // Written so that a NaN anywhere counts as a failure.
+        if (!(std::isfinite(cash) && std::abs(nav - expected) < 1e-6)) {
+            ++failures;
+        }
+    }
+    int failures{0};
+
+private:
+    RandomRealismStrategy orders_;
+    std::map<std::string, double> closes_;
+};
+
+TEST(PropertyTest, NavIsCashPlusPositionsAtCloseEvenWithNanBars) {
+    constexpr uint32_t kBaseSeed = 0x0DDBA115u;
+    for (int it = 0; it < 300; ++it) {
+        const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
+        std::mt19937 gen(seed);
+        const bool nan_bars = it % 2 == 1;
+        BacktestConfig config;
+        config.slippage_bps = 3.0;
+        config.half_spread_bps = 20.0;
+        config.commission_per_share = 0.01;
+        config.borrow["S1"].borrow_rate_bps = 400.0;
+        config.listing_windows["S2"].delisted_at = ts_plus_days(base_ts(), 20);
+        config.risk.limits.pnl.max_drawdown_pct = 0.02;
+        config.risk.limits.pnl.max_daily_loss_pct = 0.01;
+        config.risk.limits.portfolio.max_leverage = 1.0;
+        auto feed = std::make_unique<InMemoryDataFeed>();
+        std::uniform_real_distribution<double> price_d(10.0, 200.0);
+        std::uniform_int_distribution<int> percent(0, 99);
+        for (int d = 0; d < 30; ++d) {
+            for (const auto& s : kLimitSymbols) {
+                double px[4];
+                for (double& p : px) {
+                    p = round2(price_d(gen));
+                    if (nan_bars && percent(gen) < 10) {
+                        p = percent(gen) < 80 ? std::nan("") : HUGE_VAL;
+                    }
+                }
+                feed->add_bar(BarEvent{.symbol = s,
+                                       .timestamp = ts_plus_days(base_ts(), d),
+                                       .open = px[0],
+                                       .high = px[1],
+                                       .low = px[2],
+                                       .close = px[3]});
+            }
+        }
+        BacktestEngine engine(config);
+        engine.set_data_feed(std::move(feed));
+        auto owned = std::make_unique<NavAuditStrategy>(seed ^ 0x9E3779B9u);
+        auto* strategy = owned.get();
+        engine.add_strategy(std::move(owned));
+        const auto r = engine.run();
+        ASSERT_EQ(strategy->failures, 0) << "iteration " << it << " (seed=" << seed << ")";
+        for (const double value : {r.final_nav, r.total_return_pct, r.max_drawdown_pct,
+                                   r.avg_drawdown_pct, r.sharpe_ratio, r.cagr, r.avg_trade_pnl,
+                                   r.borrow_cost_paid, engine.get_portfolio().high_water_mark()}) {
+            ASSERT_TRUE(std::isfinite(value)) << "iteration " << it << " (seed=" << seed << ")";
+        }
+    }
+}
+
+// ============================================================================
+// Property 7 — The engine's incremental book is never stale
+// ============================================================================
+
+/// Compares the book each order is checked against with one built from scratch out
+/// of the portfolio and the open orders at that moment.
+class BookAuditor : public StandardRiskEngine {
+public:
+    explicit BookAuditor(RiskConfig config) : StandardRiskEngine(std::move(config)) {}
+    auto check_pre_trade(const Order& order, const IPortfolio& portfolio,
+                         const IFXRateProvider& fx) -> RiskCheckResult override {
+        if (const ProjectedBook* book = portfolio.projected_book(); book != nullptr && ctx) {
+            ++checks;
+            audit(*book, fx);
+        }
+        return StandardRiskEngine::check_pre_trade(order, portfolio, fx);
+    }
+
+    StrategyContext* ctx{nullptr};
+    int checks{0};
+    int mismatches{0};
+
+private:
+    void audit(const ProjectedBook& book, const IFXRateProvider& fx) {
+        std::map<std::string, SymbolExposure> symbols;
+        std::map<std::string, double> highest_limit;
+        for (const auto& [symbol, pos] : ctx->portfolio.positions()) {
+            symbols[symbol].position = pos.quantity;
+        }
+        for (const auto& open : ctx->get_open_orders()) {
+            auto& e = symbols[open.symbol];
+            (open.reduce_only              ? e.protective
+             : open.side == OrderSide::Buy ? e.buys
+                                           : e.sells) += open.quantity - open.filled_quantity;
+            // Only buy limits are accepted in symbols without a price.
+            double& cap = highest_limit[open.symbol];
+            cap = std::max(cap, open.limit_price.value_or(0.0));
+        }
+        ProjectedBook rebuilt;
+        for (auto& [symbol, e] : symbols) {
+            const double last = ctx->portfolio.last_price(symbol);
+            e.price = last != 0.0 ? last : highest_limit[symbol];
+            const auto* info = instrument_info(symbol);
+            e.currency = info != nullptr ? info->currency : Currency::USD;
+            rebuilt.set(symbol, info != nullptr ? info->sector : "", e);
+        }
+        auto rate = [&](Currency ccy) {
+            return fx.convert(1.0, ccy, Currency::USD);
+        };
+        for (const auto& except : kLimitSymbols) {
+            const auto a = book.totals_excluding(except, "Tech", Currency::EUR, rate);
+            const auto b = rebuilt.totals_excluding(except, "Tech", Currency::EUR, rate);
+            const double error = std::abs(a.gross - b.gross) + std::abs(a.net_upper - b.net_upper) +
+                                 std::abs(a.net_lower - b.net_lower) +
+                                 std::abs(a.long_exposure - b.long_exposure) +
+                                 std::abs(a.short_exposure - b.short_exposure) +
+                                 std::abs(a.sector_gross - b.sector_gross) +
+                                 std::abs(a.currency_gross - b.currency_gross);
+            if (!(error < 1e-6) || a.all_priced != b.all_priced || book.size() != rebuilt.size()) {
+                ++mismatches;
+            }
+        }
+    }
+};
+
+/// RandomMixedOrders that hands its context to the auditor.
+class AuditedOrders : public RandomMixedOrders {
+public:
+    AuditedOrders(uint32_t seed, BookAuditor& auditor)
+        : RandomMixedOrders(seed, {}), auditor_(auditor) {}
+    void on_start(StrategyContext& ctx) override { auditor_.ctx = &ctx; }
+
+private:
+    BookAuditor& auditor_;
+};
+
+TEST(PropertyTest, IncrementalBookMatchesARebuildAtEveryOrder) {
+    constexpr uint32_t kBaseSeed = 0x57A1Eu;
+    int checks = 0;
+    int liquidations = 0;
+    for (int it = 0; it < 150; ++it) {
+        const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
+        std::mt19937 gen(seed);
+        BacktestConfig config;
+        config.initial_capital = 200000.0;
+        config.risk.limits.portfolio.max_leverage = 1.5;
+        config.risk.limits.pnl.max_drawdown_pct = 0.05;
+        config.risk.limits.pnl.max_daily_loss_pct = 0.02;
+        config.risk.instrument_info["S0"].sector = "Tech";
+        config.risk.instrument_info["S1"].currency = Currency::EUR;
+        config.risk.instrument_info["S1"].sector = "Tech";
+        config.listing_windows["S2"].delisted_at = ts_plus_days(base_ts(), 15);
+        auto fx = std::make_unique<StaticFXProvider>();
+        fx->set_rate(Currency::EUR, Currency::USD, 1.1);
+        auto feed = std::make_unique<InMemoryDataFeed>();
+        std::uniform_real_distribution<double> move_d(-8.0, 8.0);
+        std::uniform_int_distribution<int> percent(0, 99);
+        for (int d = 0; d < 30; ++d) {
+            for (const auto& s : kLimitSymbols) {
+                if (percent(gen) < 10) {
+                    continue; // no bar: the symbol's Day orders expire without one
+                }
+                const double close = percent(gen) < 5 ? std::nan("") : round2(100.0 + move_d(gen));
+                feed->add_bar(BarEvent{.symbol = s,
+                                       .timestamp = ts_plus_days(base_ts(), d),
+                                       .open = 100.0,
+                                       .high = 109.0,
+                                       .low = 91.0,
+                                       .close = close});
+            }
+        }
+        BacktestEngine engine(config);
+        engine.set_fx_provider(std::move(fx));
+        engine.set_data_feed(std::move(feed));
+        auto owned_risk = std::make_unique<BookAuditor>(config.risk);
+        auto* auditor = owned_risk.get();
+        engine.set_risk_engine(std::move(owned_risk));
+        engine.add_strategy(std::make_unique<AuditedOrders>(seed ^ 0x9E3779B9u, *auditor));
+        liquidations += engine.run().forced_liquidations;
+        ASSERT_EQ(auditor->mismatches, 0) << "iteration " << it << " (seed=" << seed << ")";
+        checks += auditor->checks;
+    }
+    EXPECT_GT(checks, 10000);
+    EXPECT_GT(liquidations, 50); // the runs do go through liquidations and delistings
 }
 
 } // namespace

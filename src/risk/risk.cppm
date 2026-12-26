@@ -7,11 +7,12 @@
 ///
 /// Module partitions:
 /// - finkit.risk:types  - Limit structures, breach policies, events
+/// - finkit.risk:book   - Projected book: exposure range of positions + working orders
 /// - finkit.risk:engine - IRiskEngine and StandardRiskEngine
 /// - finkit.risk:var    - Historical/Parametric/Monte Carlo VaR + Expected Shortfall
 /// - finkit.risk:stress - Scenario stress testing framework
 ///
-/// @see docs/frameworks/risk.md for documentation
+/// @see docs/concepts/backtest-lifecycle.md for how the backtest engine uses it
 
 module;
 
@@ -26,6 +27,7 @@ module;
 export module finkit.risk;
 
 export import :types;
+export import :book;
 export import :engine;
 export import :var;
 export import :stress;

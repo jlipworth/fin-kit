@@ -7,6 +7,7 @@ target_sources(
          FILES
          risk.cppm
          risk-types.cppm
+         risk-book.cppm
          risk-engine.cppm
          risk-var.cppm
          risk-stress.cppm)

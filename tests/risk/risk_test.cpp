@@ -4,8 +4,11 @@
 #include <cmath>
 #include <gtest/gtest.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ql/quantlib.hpp>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -287,10 +290,20 @@ TEST(RiskTest, PreTradeMaxNotionalEnforced) {
     EXPECT_EQ(r.decision, RiskDecision::Reject);
     ASSERT_EQ(r.violated_limits.size(), 1u);
     EXPECT_EQ(r.violated_limits[0], "position.max_notional");
-    // A market order in a symbol with no observed price cannot be valued.
-    EXPECT_EQ(
-        eng.check_pre_trade(make_market_order("UNSEEN", OrderSide::Buy, 1e6), pf, fx).decision,
-        RiskDecision::Allow);
+    // Neither a market order nor a sell limit (a floor, not an estimate) can be
+    // valued in a symbol with no observed price; a buy limit caps what is paid.
+    auto decide = [&](const Order& order) {
+        return eng.check_pre_trade(order, pf, fx).decision;
+    };
+    EXPECT_EQ(decide(make_market_order("UNSEEN", OrderSide::Buy, 1.0)), RiskDecision::Reject);
+    EXPECT_EQ(decide(make_limit_order("UNSEEN", OrderSide::Sell, 1.0, 0.01)), RiskDecision::Reject);
+    EXPECT_EQ(decide(make_limit_order("UNSEEN", OrderSide::Buy, 100.0, 100.0)),
+              RiskDecision::Allow);
+    // Without a notional limit there is nothing to value it for.
+    StandardRiskEngine unlimited;
+    EXPECT_EQ(unlimited.check_pre_trade(make_market_order("UNSEEN", OrderSide::Buy, 1e6), pf, fx)
+                  .decision,
+              RiskDecision::Allow);
 }
 
 TEST(RiskTest, PreTradeDirectionalExposureLimits) {
@@ -1293,6 +1306,236 @@ TEST(RiskTest, DenominationCurrencyIsResolvedConsistently) {
     EXPECT_EQ(
         eng.check_pre_trade(make_market_order("OTHER", OrderSide::Buy, 151.0), pf, fx).decision,
         RiskDecision::Reject);
+}
+
+// ============================================================================
+// Non-finite valuations fail closed for new risk only (#47 H2)
+// ============================================================================
+
+TEST(RiskTest, UnvaluedPositionBlocksNewRiskNotExits) {
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_nav(100000.0);
+    pf.set_position(pos("DARK", 10.0, std::nan("")));
+    pf.set_position(pos("AAPL", 10.0, 100.0));
+    RiskLimits gross, net, longs, leverage, sector, currency;
+    gross.portfolio.max_gross_exposure = 50000.0;
+    net.portfolio.max_net_exposure = 50000.0;
+    longs.portfolio.max_long_exposure = 50000.0;
+    leverage.portfolio.max_leverage = 0.5;
+    sector.concentration.default_max_sector_pct = 0.5;
+    currency.concentration.default_max_currency_pct = 0.5;
+    for (const auto& limits : {gross, net, longs, leverage, sector, currency}) {
+        RiskConfig cfg;
+        cfg.limits = limits;
+        StandardRiskEngine eng(cfg);
+        auto decide = [&](OrderSide side, double qty) {
+            return eng.check_pre_trade(make_market_order("AAPL", side, qty), pf, fx).decision;
+        };
+        // DARK has no price at all, so not even one more share can be cleared.
+        EXPECT_EQ(decide(OrderSide::Buy, 1.0), RiskDecision::Reject);
+        EXPECT_EQ(decide(OrderSide::Sell, 10.0), RiskDecision::Allow);
+        // With a last price it is valued at that: 1000, leaving 48000 to buy.
+        pf.set_last_price("DARK", 100.0);
+        EXPECT_EQ(decide(OrderSide::Buy, 480.0), RiskDecision::Allow);
+        EXPECT_EQ(decide(OrderSide::Buy, 481.0), RiskDecision::Reject);
+        pf.set_last_price("DARK", 0.0);
+    }
+}
+
+TEST(RiskTest, NonFiniteNavIsNeverStoredAndFailsClosed) {
+    RiskConfig cfg;
+    cfg.limits.pnl.max_daily_loss_pct = 0.05;
+    StandardRiskEngine eng(cfg);
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_position(pos("AAPL", 100.0, 50.0));
+    pf.set_nav(100000.0);
+    (void)eng.monitor(pf, fx, make_timestamp(2024, 6, 3));
+    pf.set_nav(std::nan(""));
+    EXPECT_TRUE(eng.monitor(pf, fx, make_timestamp(2024, 6, 3, 1)).empty());
+    EXPECT_EQ(eng.check_pre_trade(make_market_order("AAPL", OrderSide::Buy, 1.0), pf, fx).decision,
+              RiskDecision::Reject);
+    EXPECT_EQ(eng.check_pre_trade(make_market_order("AAPL", OrderSide::Sell, 1.0), pf, fx).decision,
+              RiskDecision::Allow);
+    // The next day is measured from the last known NAV, announced or not.
+    for (const bool announced : {false, true}) {
+        const auto day = make_timestamp(2024, 6, announced ? 5 : 4);
+        if (announced) {
+            eng.begin_trading_day(std::nan(""), day);
+        }
+        pf.set_nav(90000.0);
+        const auto actions = eng.monitor(pf, fx, day);
+        ASSERT_EQ(actions.size(), announced ? 0u : 1u);
+        pf.set_nav(announced ? 80000.0 : 90000.0);
+        EXPECT_EQ(eng.monitor(pf, fx, day).size(), announced ? 1u : 0u);
+    }
+}
+
+TEST(RiskTest, StaticFxProviderRefusesUnusableRates) {
+    StaticFXProvider fx;
+    for (const double bad : {0.0, -1.0, std::nan(""), HUGE_VAL}) {
+        EXPECT_THROW(fx.set_rate(Currency::EUR, Currency::USD, bad), std::invalid_argument);
+    }
+    EXPECT_DOUBLE_EQ(fx.rate(Currency::EUR, Currency::USD), 1.0);
+}
+
+// ============================================================================
+// Metrics agree with what the limits see (#47 L2)
+// ============================================================================
+
+TEST(RiskTest, MetricsLeverageWithoutPositiveNav) {
+    StandardRiskEngine eng;
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    for (const double nav : {0.0, -5000.0}) {
+        pf.set_nav(nav);
+        EXPECT_DOUBLE_EQ(eng.get_metrics(pf, fx).leverage, 0.0); // nothing held
+    }
+    pf.set_position(pos("AAPL", 100.0, 50.0));
+    EXPECT_EQ(eng.get_metrics(pf, fx).leverage, HUGE_VAL);
+}
+
+TEST(RiskTest, MetricsDrawdownUsesTheReArmedReference) {
+    RiskConfig cfg;
+    cfg.limits.pnl.max_drawdown_pct = 0.10;
+    StandardRiskEngine eng(cfg);
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_hwm(100000.0);
+    pf.set_nav(80000.0); // flat: rebases to 80000
+    ASSERT_EQ(eng.monitor(pf, fx, make_timestamp(2024, 6, 1)).size(), 1u);
+    pf.set_nav(76000.0);
+    EXPECT_NEAR(eng.get_metrics(pf, fx).drawdown_pct, 0.05, 1e-12);
+}
+
+// ============================================================================
+// ProjectedBook (#47 H1, M6)
+// ============================================================================
+
+TEST(RiskTest, SymbolExposureRange) {
+    auto range = [](double position, double buys, double sells, double protective) {
+        const SymbolExposure e{.position = position,
+                               .buys = buys,
+                               .sells = sells,
+                               .protective = protective,
+                               .price = 1.0,
+                               .currency = Currency::USD};
+        return std::pair{e.lower(), e.upper()};
+    };
+    EXPECT_EQ(range(100, 20, 150, 0), (std::pair{-50.0, 120.0}));
+    // Protective stops reach flat and never beyond, whatever else is working.
+    EXPECT_EQ(range(100, 0, 0, 100), (std::pair{0.0, 100.0}));
+    EXPECT_EQ(range(100, 0, 30, 100), (std::pair{0.0, 100.0}));
+    EXPECT_EQ(range(100, 0, 100, 100), (std::pair{0.0, 100.0}));
+    EXPECT_EQ(range(100, 0, 0, 40), (std::pair{60.0, 100.0}));
+    EXPECT_EQ(range(-100, 0, 0, 60), (std::pair{-100.0, -40.0}));
+    EXPECT_EQ(range(-100, 130, 10, 60), (std::pair{-110.0, 30.0}));
+}
+
+TEST(RiskTest, IncrementalBookEqualsOneBuiltFromScratch) {
+    const std::vector<Currency> currencies = {Currency::USD, Currency::EUR, Currency::JPY};
+    const std::vector<std::string> sectors = {"", "Tech", "Energy"};
+    for (unsigned seed = 0; seed < 40; ++seed) {
+        std::mt19937 gen(0x47B00Cu + seed);
+        auto below = [&](int n) {
+            return std::uniform_int_distribution<int>(0, n - 1)(gen);
+        };
+        auto quantity = [&] {
+            return below(3) == 0 ? 0.0 : below(10000) / 7.0;
+        };
+        std::map<std::string, std::pair<std::string, SymbolExposure>> truth;
+        ProjectedBook book;
+        // Long enough to pass the periodic re-summation.
+        for (int step = 0; step < 5000; ++step) {
+            const std::string symbol = "S" + std::to_string(below(25));
+            SymbolExposure e{.position = below(2) == 0 ? quantity() : -quantity(),
+                             .buys = quantity(),
+                             .sells = quantity(),
+                             .protective = quantity(),
+                             .price = std::nullopt,
+                             .currency = currencies[static_cast<size_t>(below(3))]};
+            if (below(200) != 0) {
+                e.price = below(50000) / 11.0;
+            }
+            if (below(100) == 0) {
+                e.price = below(5) == 0 ? 1e308 : 1e18; // bad ticks: overflow and absorption
+            }
+            const auto& sector = sectors[static_cast<size_t>(below(3))];
+            truth[symbol] = {sector, e};
+            book.set(symbol, sector, e);
+            if (step % 25 != 0) {
+                continue;
+            }
+            ProjectedBook rebuilt;
+            for (const auto& [name, entry] : truth) {
+                rebuilt.set(name, entry.first, entry.second);
+            }
+            ASSERT_EQ(book.size(), rebuilt.size());
+            auto rate = [](Currency c) {
+                return c == Currency::USD ? 1.0 : c == Currency::EUR ? 1.1 : 0.007;
+            };
+            const std::string except = "S" + std::to_string(below(25));
+            const auto a = book.totals_excluding(except, sector, e.currency, rate);
+            const auto b = rebuilt.totals_excluding(except, sector, e.currency, rate);
+            ASSERT_EQ(a.all_priced, b.all_priced);
+            if (!std::isfinite(b.gross)) {
+                ASSERT_FALSE(std::isfinite(a.gross));
+                continue;
+            }
+            // The excluded symbol's own size limits how exactly it can be taken out.
+            const double own = BookTotals::of(truth[except].second).gross;
+            auto same = [&](double x, double y) {
+                return std::abs(x - y) <= 1e-9 * (1.0 + b.gross) + 1e-12 * own;
+            };
+            for (const auto& [x, y] :
+                 {std::pair{a.gross, b.gross}, std::pair{a.net_upper, b.net_upper},
+                  std::pair{a.net_lower, b.net_lower}, std::pair{a.long_exposure, b.long_exposure},
+                  std::pair{a.short_exposure, b.short_exposure},
+                  std::pair{a.sector_gross, b.sector_gross},
+                  std::pair{a.currency_gross, b.currency_gross}}) {
+                ASSERT_TRUE(same(x, y))
+                    << "seed " << seed << " step " << step << ": " << x << " vs " << y;
+            }
+        }
+    }
+}
+
+TEST(RiskTest, LastValidFxProviderBridgesGaps) {
+    class Scripted : public IFXRateProvider {
+    public:
+        explicit Scripted(const double& rate) : rate_(rate) {}
+        auto rate(Currency, Currency) const -> double override { return rate_; }
+        auto convert(double amount, Currency, Currency) const -> double override {
+            return amount * rate_;
+        }
+
+    private:
+        const double& rate_;
+    };
+    double current = std::nan("");
+    LastValidFXProvider fx(std::make_unique<Scripted>(current));
+    EXPECT_TRUE(std::isnan(fx.convert(1.0, Currency::EUR, Currency::USD))); // never known
+    current = 1.25;
+    EXPECT_DOUBLE_EQ(fx.convert(2.0, Currency::EUR, Currency::USD), 2.5);
+    for (const double bad : {std::nan(""), HUGE_VAL, 0.0, -1.0}) {
+        current = bad;
+        EXPECT_DOUBLE_EQ(fx.convert(2.0, Currency::EUR, Currency::USD), 2.5);
+        EXPECT_DOUBLE_EQ(fx.rate(Currency::EUR, Currency::USD), 1.25);
+    }
+    fx.reset();
+    EXPECT_TRUE(std::isnan(fx.rate(Currency::EUR, Currency::USD)));
+}
+
+TEST(RiskTest, MetricsDoNotPassOffAPartialSumAsTheBook) {
+    StandardRiskEngine eng;
+    StaticFXProvider fx;
+    MockPortfolio pf;
+    pf.set_nav(1000.0);
+    pf.set_position(pos("AAPL", 1.0, 100.0));
+    pf.set_position(pos("DARK", 1.0, std::nan("")));
+    EXPECT_TRUE(std::isnan(eng.get_metrics(pf, fx).gross_exposure));
+    EXPECT_TRUE(std::isnan(eng.get_metrics(pf, fx).leverage));
 }
 
 } // namespace

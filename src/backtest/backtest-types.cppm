@@ -15,6 +15,7 @@ module;
 #include <ql/quantlib.hpp>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 export module finkit.backtest:types;
@@ -75,6 +76,9 @@ struct DelistingEvent {
 // ============================================================================
 
 struct BacktestConfig {
+    // First and last UTC calendar date of the run, both inclusive. Bars outside are
+    // dropped, so indicator warm-up needs an earlier start_date. An unset (null)
+    // date leaves that side open.
     ql::Date start_date;
     ql::Date end_date;
     double initial_capital{1000000.0};
@@ -154,6 +158,7 @@ struct BacktestResult {
     int forced_liquidations{0};
 
     // Realism statistics (Phase 10)
+    int out_of_range_bars_dropped{0};    // Bars outside [start_date, end_date]
     int out_of_order_bars_dropped{0};    // Bars rejected by the look-ahead guard
     int inactive_symbol_bars_dropped{0}; // Bars dropped outside a symbol's listing window
     vector<DelistingEvent> delisting_events;
@@ -171,6 +176,11 @@ struct BacktestResult {
 ///
 /// Position market value is totalled per currency as marks and fills arrive, so
 /// nav() costs one FX conversion per currency however many positions are held.
+///
+/// Positions are valued at the last finite price observed through mark_to_market().
+/// A non-finite price is no observation and a fill price is not a mark, so neither
+/// can move the value of shares already held. Until a symbol has been marked, its
+/// fills are all there is to go by.
 class Portfolio : public finkit::risk::IPortfolio {
 public:
     explicit Portfolio(Currency base_ccy = Currency::USD) : base_currency_(base_ccy) {}
@@ -211,12 +221,14 @@ public:
         return it != last_prices_.end() ? it->second : 0.0;
     }
 
-    /// Record an observed price. Prices of symbols not held are remembered too,
-    /// so that risk checks can value the first order in a symbol.
+    /// Record an observed price; ignored unless finite. Prices of symbols not held
+    /// are remembered too, so that risk checks can value the first order in a symbol.
     void mark_to_market(const string& symbol, double price, Timestamp ts) {
-        if (std::isfinite(price)) {
-            last_prices_[symbol] = price;
+        if (!std::isfinite(price)) {
+            return;
         }
+        last_prices_[symbol] = price;
+        changed_.add(symbol);
         if (auto it = positions_.find(symbol); it != positions_.end()) {
             Position& pos = it->second;
             const double old_value = market_value(pos);
@@ -287,7 +299,9 @@ public:
             pos.avg_cost = 0.0;
         }
 
-        pos.market_price = fill.price;
+        auto mark = last_prices_.find(fill.symbol);
+        pos.market_price = mark != last_prices_.end() ? mark->second : fill.price;
+        changed_.add(fill.symbol);
         pos.last_updated = fill.fill_time;
         pos.commissions_paid += fill.commission;
 
@@ -346,9 +360,14 @@ public:
     }
 
     void update_high_water_mark(double nav_value) {
-        if (nav_value > high_water_mark_) {
+        if (std::isfinite(nav_value) && nav_value > high_water_mark_) {
             high_water_mark_ = nav_value;
         }
+    }
+
+    /// Visit each symbol whose position or price changed since the last call.
+    template <typename Visitor> void drain_changed_symbols(Visitor&& visit) {
+        changed_.drain(std::forward<Visitor>(visit));
     }
 
 private:
@@ -356,7 +375,7 @@ private:
     /// accumulated floating-point drift at negligible amortized cost.
     static constexpr int RESUM_INTERVAL = 4096;
 
-    /// A closed position is worth 0 even if its symbol's last mark is NaN.
+    /// A closed position is worth exactly 0, whatever its last mark.
     [[nodiscard]] static auto market_value(const Position& pos) -> double {
         return pos.quantity == 0.0 ? 0.0 : pos.quantity * pos.market_price;
     }
@@ -365,8 +384,8 @@ private:
     void update_market_value(Currency ccy, double delta) {
         const std::size_t i = finkit::risk::currency_index(ccy);
         market_values_[i] += delta;
-        // A NaN/inf mark poisons the running total: deltas cannot remove it once
-        // the price recovers, so rebuild from the positions.
+        // An overflow poisons the running total: deltas cannot remove it once the
+        // price recovers, so rebuild from the positions.
         if (++updates_[i] >= RESUM_INTERVAL || !std::isfinite(market_values_[i])) {
             updates_[i] = 0;
             market_values_[i] = 0.0;
@@ -385,6 +404,7 @@ private:
     std::array<double, finkit::risk::CURRENCY_COUNT> market_values_{}; // By position currency
     std::array<int, finkit::risk::CURRENCY_COUNT> updates_{};          // Since last re-sum
     double high_water_mark_{0.0};
+    finkit::trading::ChangedSymbols changed_;
 };
 
 // ============================================================================
