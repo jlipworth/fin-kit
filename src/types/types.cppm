@@ -662,7 +662,8 @@ struct FuturesContract {
     double notional{0.0};         // $100,000 or $200,000
     double tick_size{1.0 / 32.0}; // Minimum price increment
 
-    // Deliverable grade specifications (maturity range in years)
+    // Deliverable grade specifications (remaining maturity in years, to the nearest month).
+    // 0.0 means no limit.
     double min_maturity_years{0.0}; // e.g., 6.5 for TY
     double max_maturity_years{0.0}; // e.g., 10.0 for TY
 };

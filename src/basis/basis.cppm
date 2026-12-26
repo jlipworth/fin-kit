@@ -70,6 +70,29 @@ struct InterimCoupons {
     return std::round(conversion_factor * 10'000.0) / 10'000.0;
 }
 
+/// Throw if the bond's remaining term is outside the contract's deliverable range, for each
+/// limit that is set. As in CME's rules, the term counts from the first day of the delivery
+/// month, except for the TU maximum, which counts from the last.
+inline void require_deliverable(const finkit::types::Bond& bond,
+                                const finkit::types::FuturesContract& futures) {
+    const ql::Date last_day = ql::Date::endOfMonth(futures.first_delivery);
+    const ql::Date first_day(1, last_day.month(), last_day.year());
+    const auto add_years = [](const ql::Date& from, double years) {
+        return from + ql::Period(static_cast<int>(std::lround(years * 12.0)), ql::Months);
+    };
+    const bool too_short = futures.min_maturity_years > 0.0 &&
+                           bond.maturity < add_years(first_day, futures.min_maturity_years);
+    const bool two_year = futures.product == finkit::types::TreasuryFuturesProduct::TU;
+    const bool too_long =
+        futures.max_maturity_years > 0.0 &&
+        bond.maturity > (two_year
+                             ? ql::Date::endOfMonth(add_years(last_day, futures.max_maturity_years))
+                             : add_years(first_day, futures.max_maturity_years));
+    if (too_short || too_long) {
+        throw std::invalid_argument("maturity is outside the contract's deliverable range");
+    }
+}
+
 /// Face value of one contract, from the product when the contract does not state it
 [[nodiscard]] auto contract_face(const finkit::types::FuturesContract& futures) -> double {
     if (finkit::types::is_valid_price(futures.notional)) {
@@ -286,10 +309,10 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
 /// the conversion factor rounded to four decimals, as CME does. Accrued interest comes from
 /// each bond's schedule; `accrued_interest` and a cached `dirty_price` are ignored.
 ///
-/// Bonds that cannot be analyzed (matured by delivery, or without a positive finite clean
-/// price) are listed in `skipped_cusips` and left out of the ranking and summary statistics.
-/// That is every bond without a positive finite futures price, a first delivery date and a
-/// settlement date.
+/// Bonds that cannot be analyzed (matured by delivery, outside the contract's maturity range
+/// where that is set, or without a positive finite clean price) are listed in `skipped_cusips` and
+/// left out of the ranking and summary statistics. That is every bond without a positive finite
+/// futures price, a first delivery date and a settlement date.
 [[nodiscard]] auto analyze_basket(const FuturesContract& futures, const vector<Bond>& bonds,
                                   const ql::Date& settle_date,
                                   double repo_rate) -> DeliverableBasket {
@@ -319,6 +342,7 @@ implied_repo_rate(const Bond& bond, const FuturesContract& futures, double cf,
             if (bond.maturity <= delivery_date) {
                 throw std::invalid_argument("bond matures on or before delivery");
             }
+            detail::require_deliverable(bond, futures);
             // An unpriced bond would look infinitely cheap and win the ranking
             finkit::types::require_price(bond.clean_price, "Bond clean price");
 

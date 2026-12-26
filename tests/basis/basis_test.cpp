@@ -421,6 +421,42 @@ TEST(TreasuryBasisTest, UnpricedBondsCannotBeCheapestToDeliver) {
     EXPECT_EQ(basket.skipped_cusips, expected_skips);
 }
 
+TEST(TreasuryBasisTest, BasketHonoursTheContractMaturityRange) {
+    const auto maturing = [](const std::string& cusip, const ql::Date& maturity) {
+        auto bond = make_bond();
+        bond.cusip = cusip;
+        bond.maturity = maturity;
+        return bond;
+    };
+    auto futures = make_futures(); // September 2025
+    const std::vector<Bond> bonds = {maturing("2Y", ql::Date(15, ql::September, 2027)),
+                                     maturing("6Y5M", ql::Date(15, ql::February, 2032)),
+                                     maturing("6Y6M", ql::Date(15, ql::March, 2032)),
+                                     maturing("7Y11M", ql::Date(15, ql::August, 2033)),
+                                     maturing("8Y", ql::Date(15, ql::September, 2033))};
+    // Unset: the caller has filtered
+    EXPECT_EQ(analyze_basket(futures, bonds, settle, repo).bonds.size(), bonds.size());
+
+    futures.min_maturity_years = 6.5;
+    futures.max_maturity_years = 8.0;
+    const auto basket = analyze_basket(futures, bonds, settle, repo);
+    EXPECT_EQ(basket.skipped_cusips, (std::vector<std::string>{"2Y", "6Y5M", "8Y"}));
+    EXPECT_EQ(basket.bonds.size(), 2U);
+
+    // TU counts its maximum from the last day of the delivery month, so the 2-year note
+    // issued at the end of it is deliverable
+    futures.product = TreasuryFuturesProduct::TU;
+    futures.min_maturity_years = 1.75;
+    futures.max_maturity_years = 2.0;
+    const auto notes = analyze_basket(futures,
+                                      {maturing("1Y8M", ql::Date(31, ql::May, 2027)),
+                                       maturing("1Y9M", ql::Date(30, ql::June, 2027)),
+                                       maturing("2Y", ql::Date(30, ql::September, 2027)),
+                                       maturing("2Y1M", ql::Date(31, ql::October, 2027))},
+                                      settle, repo);
+    EXPECT_EQ(notes.skipped_cusips, (std::vector<std::string>{"1Y8M", "2Y1M"}));
+}
+
 TEST(TreasuryBasisTest, UnpricedFuturesSkipTheWholeBasket) {
     for (const double price : {0.0, -112.0, nan, infinity}) {
         const auto basket =
