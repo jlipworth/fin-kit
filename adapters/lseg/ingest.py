@@ -22,6 +22,8 @@ import sys
 import time
 
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from lseg_toolkit.timeseries import LSEGDataClient
 
 MAXLEN = 10_000
@@ -60,7 +62,9 @@ def extract_price(row):
 def publish_snapshot(r, df, ts):
     """Publish each instrument's price; return how many were published.
 
-    A bad value or Redis error for one instrument does not affect the others.
+    A bad value or rejected command for one instrument does not affect the
+    others. If Redis is unreachable the rest are skipped, because each would
+    wait for the timeout too; the next poll tries again.
     """
     if df is None or df.empty or "Instrument" not in df.columns:
         return 0
@@ -82,6 +86,9 @@ def publish_snapshot(r, df, ts):
                 approximate=True,
             )
             published += 1
+        except (redis.ConnectionError, redis.TimeoutError) as e:
+            print(f"[lseg-adapter] Redis unavailable: {e}", file=sys.stderr)
+            break
         except Exception as e:
             print(f"[lseg-adapter] {code} publish error: {e}", file=sys.stderr)
     return published
@@ -98,6 +105,21 @@ def publish_heartbeat(r, ts):
         )
     except redis.RedisError as e:
         print(f"[lseg-adapter] heartbeat error: {e}", file=sys.stderr)
+
+
+def connect_redis(host, port):
+    """Return a client that fails after REDIS_TIMEOUT_S instead of retrying.
+
+    By default redis-py repeats a timed-out command several times.
+    """
+    return redis.Redis(
+        host=host,
+        port=port,
+        decode_responses=True,
+        socket_connect_timeout=REDIS_TIMEOUT_S,
+        socket_timeout=REDIS_TIMEOUT_S,
+        retry=Retry(NoBackoff(), 0),
+    )
 
 
 def positive_seconds(text):
@@ -140,13 +162,7 @@ def main():
     )
     args = parser.parse_args()
 
-    r = redis.Redis(
-        host=args.redis_host,
-        port=args.redis_port,
-        decode_responses=True,
-        socket_connect_timeout=REDIS_TIMEOUT_S,
-        socket_timeout=REDIS_TIMEOUT_S,
-    )
+    r = connect_redis(args.redis_host, args.redis_port)
     address = f"{args.redis_host}:{args.redis_port}"
     try:
         r.ping()

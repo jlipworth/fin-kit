@@ -18,6 +18,21 @@ variables:
     -s compiler.cppstd=20 -s compiler.libcxx=libc++
     -s build_type=Debug
 
+# Empty servers for the storage tests, which are skipped when the variables that
+# name them are not set. The ctest and web suites each have their own Redis: the
+# former changes server settings, and the web server consumes every stream.
+services:
+  redis-ctest:
+    image: redis:7-alpine
+  redis-web:
+    image: redis:7-alpine
+  timescaledb:
+    image: timescale/timescaledb:2.32.3-pg17
+    environment:
+      POSTGRES_USER: finkit
+      POSTGRES_PASSWORD: finkit
+      POSTGRES_DB: finkit
+
 steps:
   build-image:
     image: docker
@@ -61,7 +76,15 @@ steps:
 
   test:
     image: *image
+    environment:
+      TSDB_HOST: timescaledb
+      TSDB_DATABASE: finkit
+      TSDB_USER: finkit
+      TSDB_PASSWORD: finkit
+      FINKIT_TEST_REDIS_URL: redis://redis-ctest:6379
     commands:
+      # Wait for the database to start
+      - for i in $(seq 30); do ctest --preset conan-release -R DataStoreTest.ConnectsAndQueriesSuccessfully > /dev/null 2>&1 && break; sleep 2; done
       - ctest --preset conan-release --output-on-failure
     depends_on:
       - build-release
@@ -86,6 +109,10 @@ steps:
 
   web-server:
     image: *bun_image
+    environment:
+      FINKIT_TEST_REDIS_URL: redis://redis-web:6379
+      # Waits for the server to start, and creates a database per test
+      FINKIT_TEST_TSDB_URL: postgres://finkit:finkit@timescaledb:5432/finkit
     commands:
       - cd web/server
       - bun install --frozen-lockfile

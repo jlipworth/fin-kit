@@ -42,7 +42,6 @@ function InstrumentPanel({ code, label, latest, connected }: InstrumentPanelProp
       label={label}
       latest={latest}
       history={history}
-      historySettled={!historyQuery.isPending}
       dimmed={!connected}
     />
   );

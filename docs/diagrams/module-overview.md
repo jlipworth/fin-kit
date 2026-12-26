@@ -19,6 +19,7 @@ graph TD
         R[risk]
         TR[trading]
         ST[stats]
+        P[portfolio]
         D[data]
         T[types]
         C[core]
@@ -42,15 +43,16 @@ graph TD
     R --> ST
     R --> T
     TR --> T
-    AN --> D
+    AN --> BS
     AN --> T
     AN --> QL
-    CU --> D
+    CU --> BS
     CU --> BT
     CU --> T
     BS --> T
     BT --> T
     VAL --> T
+    P --> T
     D --> C
     D --> PQ
     C --> SPD

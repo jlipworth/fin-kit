@@ -1,6 +1,8 @@
 // The dashboard package has no test runner, so its pure chart logic is tested here.
 import { describe, expect, test } from "bun:test";
-import { bufferLivePoint, formatPrice, mergeSeries, toSeriesPoint, type SeriesPoint } from "../../dashboard/src/lib/series";
+import {
+  bufferLivePoint, formatPrice, mergeSeries, SeriesFeed, toSeriesPoint, type SeriesPoint,
+} from "../../dashboard/src/lib/series";
 
 describe("toSeriesPoint", () => {
   test("converts milliseconds to whole seconds", () => {
@@ -62,5 +64,49 @@ describe("mergeSeries", () => {
       { time: 1, value: 1.9 },
       { time: 2, value: 2.5 },
     ]);
+  });
+});
+
+describe("SeriesFeed", () => {
+  const point = (time: number) => ({ price: `${time}`, timestamp: time * 1_000 });
+  const times = (points: SeriesPoint[] | null) => points?.map((p) => p.time);
+
+  test("shows history that arrives after a failed request, with the live points so far", () => {
+    const feed = new SeriesFeed();
+    feed.live(point(10));
+    expect(feed.history(undefined)).toBeNull(); // the first request failed
+    feed.live(point(11));
+    expect(times(feed.history([point(8), point(9)]))).toEqual([8, 9, 10, 11]); // a refetch
+    expect(feed.live(point(12))?.time).toBe(12);
+  });
+
+  test("shows history that arrives after an empty response", () => {
+    const feed = new SeriesFeed();
+    expect(feed.history([])).toBeNull();
+    expect(times(feed.history([point(8)]))).toEqual([8]);
+  });
+
+  test("shows history once", () => {
+    const feed = new SeriesFeed();
+    feed.history([point(8)]);
+    expect(feed.history([point(8), point(9)])).toBeNull();
+  });
+
+  test("skips stale live points", () => {
+    const feed = new SeriesFeed();
+    feed.history([point(8)]);
+    expect(feed.live(point(7))).toBeNull();
+    expect(feed.live(point(8))?.time).toBe(8);
+  });
+
+  test("a time far in the future does not block later points", () => {
+    const now = Math.floor(Date.now() / 1_000);
+    const microseconds = { price: "1", timestamp: now * 1_000_000 };
+    const feed = new SeriesFeed();
+    expect(feed.live(microseconds)).toBeNull();
+    expect(feed.live(point(now))?.time).toBe(now);
+    expect(times(new SeriesFeed().history([microseconds, point(now)]))).toEqual([now]);
+    // The publisher's clock may be somewhat ahead of the browser's.
+    expect(feed.live(point(now + 60))?.time).toBe(now + 60);
   });
 });

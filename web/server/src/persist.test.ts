@@ -1,12 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import {
-  ensureSql,
-  initPersistence,
-  persistMessage,
-  resolveTable,
-  RETRY_COOLDOWN_MS,
-  StreamLog,
-} from "./persist";
+import { Database, initPersistence, persistMessage, resolveTable, StreamLog } from "./persist";
 import { appRouter, normalizeHistoryData, streamPatternToSqlLike } from "./trpc";
 
 describe("resolveTable", () => {
@@ -58,149 +51,196 @@ describe("persistence", () => {
     return initPersistence(undefined);
   });
 
-  /** A fake database that enforces the (stream, entry_id, ts) unique index. */
+  const pgError = (code: string) => Object.assign(new Error(`secret detail ${code}`), { code });
+  const SAVED = { persisted: true, retryable: false };
+  const DROPPED = { persisted: false, retryable: false };
+  const RETRY = { persisted: false, retryable: true };
+
+  /** A fake database. SQL semantics are covered by storage.integration.test.ts. */
   function setup() {
     const state = {
-      clock: 0,
-      error: null as unknown,
+      /** Error for each statement, or null to run it. */
+      fail: (_statement: string): unknown => null,
+      /** The database stops answering. */
+      hung: false,
       statements: [] as string[],
-      rows: new Map<string, unknown[]>(),
-      /** The next insert commits, but its reply never arrives. */
-      loseNextReply: false,
-      get attempts() {
-        return this.statements.length;
+      rows: [] as unknown[][],
+      /** Options of each pool opened, and those ended. */
+      opened: [] as any[],
+      ended: 0,
+      count(text: string) {
+        return this.statements.filter((s) => s.includes(text)).length;
       },
     };
-    const sql = async (strings: TemplateStringsArray, ...values: unknown[]) => {
-      const statement = strings.join("?").replace(/\s+/g, " ").trim();
-      state.statements.push(statement);
-      if (state.error) throw state.error;
-      if (!statement.startsWith("INSERT")) return [];
-      const [stream, entryId, , , ts] = values;
-      const key = JSON.stringify([stream, entryId, ts]);
-      if (!state.rows.has(key)) state.rows.set(key, values);
-      else if (!statement.includes("ON CONFLICT (stream, entry_id, ts) DO NOTHING")) {
-        throw pgError("23505");
-      }
-      if (state.loseNextReply) {
-        state.loseNextReply = false;
-        throw pgError("CONNECTION_CLOSED");
-      }
-      return [];
+    const connect = (options?: any) => {
+      state.opened.push(options);
+      const run = async (strings: TemplateStringsArray, values: unknown[]) => {
+        const statement = strings.join("?").replace(/\s+/g, " ").trim();
+        state.statements.push(statement);
+        if (state.hung) await new Promise(() => {});
+        const error = state.fail(statement);
+        if (error) throw error;
+        if (statement.startsWith("INSERT")) state.rows.push(values);
+        return [];
+      };
+      // Like the real library, run a query only when awaited, not when it is
+      // embedded in another as a fragment.
+      const sql = (strings: TemplateStringsArray, ...values: unknown[]) => ({
+        then: (resolve: any, reject: any) => run(strings, values).then(resolve, reject),
+      });
+      return Object.assign(sql, {
+        json: (value: unknown) => ({ json: value }),
+        end: async () => void state.ended++,
+      }) as any;
     };
-    return { state, sql: sql as any, log: new StreamLog(sql as any, () => state.clock) };
+    return { state, connect, log: new StreamLog(connect) };
   }
-  const pgError = (code: string) => Object.assign(new Error(code), { code });
 
   test("inserts with the time Redis received the message", async () => {
     const { state, log } = setup();
-    const result = await log.persist("market:futures:TY", { price: "1" }, "1700000000000-3");
-    expect(result).toEqual({ persisted: true, retryable: false });
-    expect([...state.rows.values()]).toEqual([
+    expect(await log.persist("market:futures:TY", { price: "1" }, "1700000000000-3")).toEqual(SAVED);
+    expect(state.rows).toEqual([
       [
         "market:futures:TY",
         "1700000000000-3",
         "futures_treasury",
-        '{"price":"1"}',
+        { json: { price: "1" } },
         new Date(1700000000000),
       ],
     ]);
   });
 
-  test("writes a redelivered message only once", async () => {
-    const { state, log } = setup();
-    const persist = (id: string) => log.persist("market:futures:TY", { price: "1" }, id);
-    state.loseNextReply = true;
-    expect(await persist("1-0")).toEqual({ persisted: false, retryable: true });
-    state.clock += RETRY_COOLDOWN_MS;
-    expect(await persist("1-0")).toEqual({ persisted: true, retryable: false }); // retry
-    expect(await persist("1-0")).toEqual({ persisted: true, retryable: false }); // group reset
-    expect(state.rows.size).toBe(1);
-
-    await persist("1-1"); // same millisecond, different message
-    await log.persist("market:futures:US", { price: "1" }, "1-0"); // different stream
-    expect(state.rows.size).toBe(3);
-  });
-
-  test("adds entry_id to an existing table before indexing it", async () => {
-    const { state, log } = setup();
-    await log.ensureReady();
-    const position = (text: string) => state.statements.findIndex((s) => s.includes(text));
-    expect(position("CREATE TABLE IF NOT EXISTS stream_log")).toBe(0);
-    expect(position("ADD COLUMN IF NOT EXISTS entry_id")).toBe(1);
-    expect(position("CREATE UNIQUE INDEX")).toBeGreaterThan(1);
-  });
-
   test("concurrent callers share one schema setup", async () => {
     const { state, log } = setup();
-    await log.ensureReady();
-    const { state: shared, log: other } = setup();
-    await Promise.all([other.ensureReady(), other.ensureReady(), other.ensureReady()]);
-    expect(shared.attempts).toBe(state.attempts);
-
-    await other.ensureReady(); // already done
-    expect(shared.attempts).toBe(state.attempts);
+    await Promise.all([log.ensureReady(), log.ensureReady(), log.ensureReady()]);
+    await log.ensureReady(); // already done
+    expect(state.count("CREATE TABLE")).toBe(1);
   });
 
   test("settles unmapped streams without touching the database", async () => {
     const { state, log } = setup();
-    expect(await log.persist("heartbeat:x", {}, "1-0")).toEqual({
-      persisted: false,
-      retryable: false,
-    });
-    expect(state.attempts).toBe(0);
+    expect(await log.persist("heartbeat:x", {}, "1-0")).toEqual(DROPPED);
+    expect(state.statements).toEqual([]);
   });
 
-  test("reports outages as retryable, backs off, then recovers", async () => {
+  test("reports outages as retryable, then recovers", async () => {
     const { state, log } = setup();
     const persist = () => log.persist("market:futures:TY", {}, "1-0");
-    state.error = pgError("ECONNREFUSED");
-    expect(await persist()).toEqual({ persisted: false, retryable: true });
-    const attempts = state.attempts;
-
-    state.error = null;
-    expect(await persist()).toEqual({ persisted: false, retryable: true });
-    expect(state.attempts).toBe(attempts); // still cooling down
-
-    state.clock += RETRY_COOLDOWN_MS;
-    expect((await persist()).persisted).toBe(true); // creates the schema late
-    expect(state.rows.size).toBe(1);
+    state.fail = () => pgError("ECONNREFUSED");
+    expect(await persist()).toEqual(RETRY);
+    state.fail = () => null;
+    expect(await persist()).toEqual(SAVED); // creates the schema late
   });
 
   test("does not retry data the database rejects", async () => {
     const { state, log } = setup();
-    await log.ensureReady();
-    state.error = pgError("22P05"); // untranslatable character
-    expect(await log.persist("market:futures:TY", {}, "1-0")).toEqual({
-      persisted: false,
-      retryable: false,
-    });
-    state.error = null; // and it does not trigger the cooldown
-    expect((await log.persist("market:futures:TY", {}, "2-0")).persisted).toBe(true);
+    state.fail = (s) => (s.startsWith("INSERT") ? pgError("22P05") : null);
+    expect(await log.persist("market:futures:TY", {}, "1-0")).toEqual(DROPPED);
   });
 
+  test("does not blame the message for a failed schema setup", async () => {
+    const { state, log } = setup();
+    // Two servers creating the table at once can hit a unique violation.
+    state.fail = (s) => (s.startsWith("CREATE TABLE") ? pgError("23505") : null);
+    expect(await log.persist("market:futures:TY", {}, "1-0")).toEqual(RETRY);
+  });
+
+  test("repairs a schema that disappears while running", async () => {
+    const { state, log } = setup();
+    const persist = () => log.persist("market:futures:TY", {}, "1-0");
+    await persist();
+    expect(state.count("CREATE TABLE")).toBe(1);
+    state.fail = (s) => (s.startsWith("INSERT") ? pgError("42P01") : null);
+    expect(await persist()).toEqual(RETRY);
+    state.fail = () => null;
+    expect(await persist()).toEqual(SAVED);
+    expect(state.count("CREATE TABLE")).toBe(2);
+  });
+
+  test("abandons a database that stops answering, and reconnects", async () => {
+    const { state, connect } = setup();
+    const db = new Database(() => connect(), 20);
+    state.hung = true;
+    await expect(db.run((sql) => sql`SELECT 1`)).rejects.toThrow("no answer from the database");
+    expect(state.ended).toBe(1);
+    state.hung = false;
+    await db.run((sql) => sql`SELECT 1`);
+    expect(state.opened).toHaveLength(2);
+  });
+
+  test("concurrent timeouts replace the pool once", async () => {
+    const { state, connect } = setup();
+    const db = new Database(() => connect(), 20);
+    state.hung = true;
+    const query = () => db.run((sql) => sql`SELECT 1`).catch(() => {});
+    await Promise.all([query(), query(), query()]);
+    expect(state.ended).toBe(1);
+    state.hung = false;
+    await query();
+    expect(state.opened).toHaveLength(2);
+  });
+
+  const config = { host: "db", port: 5432, database: "d", username: "u", password: "" };
+  const history = (input = {}) =>
+    appRouter.createCaller({}).history.byStream({ stream: "market:futures:TY", ...input });
+
   test("is disabled without configuration", async () => {
-    expect(await persistMessage("market:futures:TY", {}, "1-0")).toEqual({
-      persisted: false,
-      retryable: false,
-    });
-    expect(await ensureSql()).toBeNull();
+    expect(await persistMessage("market:futures:TY", {}, "1-0")).toEqual(DROPPED);
     await expect(history()).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
   });
 
-  const history = () =>
-    appRouter.createCaller({}).history.byStream({ stream: "market:futures:TY" });
+  test("history has its own pool, and every pool limits statement time", async () => {
+    const { state, connect } = setup();
+    await initPersistence(config, connect as any);
+    const before = state.opened.length;
+    await history();
+    expect(state.opened).toHaveLength(before + 1);
+    for (const options of state.opened) {
+      expect(options.connection.statement_timeout).toBeGreaterThan(0);
+    }
+  });
 
   test("history recovers after an outage at startup without a live message", async () => {
-    const { state, sql } = setup();
-    const config = { host: "db", port: 5432, database: "d", username: "u", password: "" };
-    state.error = pgError("ECONNREFUSED");
-    await initPersistence(config, (() => sql) as any);
-    await expect(ensureSql()).rejects.toThrow("ECONNREFUSED");
+    const { state, connect } = setup();
+    state.fail = () => pgError("ECONNREFUSED");
+    await initPersistence(config, connect as any);
     await expect(history()).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
-
-    state.error = null;
+    state.fail = () => null;
     expect(await history()).toEqual([]);
-    expect(await ensureSql()).toBe(sql);
+  });
+
+  test("history reports an outage after startup without leaking details", async () => {
+    const { state, connect } = setup();
+    await initPersistence(config, connect as any);
+    expect(await history()).toEqual([]);
+    state.fail = () => pgError("ECONNREFUSED");
+    const err = await history().catch((e) => e);
+    expect(err).toMatchObject({ code: "SERVICE_UNAVAILABLE", message: "TimescaleDB unavailable" });
+    expect(String(err.cause)).not.toContain("secret");
+  });
+
+  test("history repairs a missing schema", async () => {
+    const { state, connect } = setup();
+    await initPersistence(config, connect as any);
+    const created = state.count("CREATE TABLE");
+    state.fail = (s) =>
+      s.includes("ORDER BY ts DESC LIMIT") && state.count("CREATE TABLE") === created
+        ? pgError("42P01")
+        : null;
+    expect(await history()).toEqual([]);
+    expect(state.count("CREATE TABLE")).toBe(created + 1);
+  });
+
+  test("history rejects invalid input as the caller's mistake", async () => {
+    const { state, connect } = setup();
+    await initPersistence(config, connect as any);
+    for (const limit of [1.5, 0, 10_001]) {
+      await expect(history({ limit })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    }
+    state.fail = () => pgError("22008"); // e.g. a time out of range
+    await expect(history({ from: 1e300 })).rejects.toMatchObject({
+      code: "BAD_REQUEST",
+      message: "Invalid history query",
+    });
   });
 });

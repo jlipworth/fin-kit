@@ -5,6 +5,11 @@ const STREAM_PREFIXES = ["market:", "calc:", "heartbeat:"];
 const CONSUMER_GROUP = "dashboard";
 const CONSUMER_NAME = "dashboard-1";
 const SCAN_INTERVAL_MS = 5_000;
+/**
+ * Reconnect if Redis does not answer for this long. Must exceed the time a read
+ * blocks (1 s), or idle streams would look like a dead link.
+ */
+const SOCKET_TIMEOUT_MS = 5_000;
 
 let redis: Redis;
 let subscriberRedis: Redis; // separate connection for blocking XREADGROUP
@@ -15,15 +20,17 @@ export function getRedis(): Redis {
 
 /** Initialize Redis connections */
 export function initRedis(host: string, port: number) {
-  redis = new Redis({ host, port, maxRetriesPerRequest: null });
-  subscriberRedis = new Redis({ host, port, maxRetriesPerRequest: null });
+  // Commands interrupted by a disconnect are resent; all of ours can be repeated.
+  const options = { host, port, maxRetriesPerRequest: null, socketTimeout: SOCKET_TIMEOUT_MS };
+  redis = new Redis(options);
+  subscriberRedis = new Redis(options);
   for (const client of [redis, subscriberRedis]) {
     client.on("error", (err) => console.error("[redis] connection error:", err.message));
   }
 }
 
 /**
- * Consume every message across all discovered streams, forever, scanning
+ * Deliver and persist every message across all discovered streams, forever, scanning
  * periodically for new streams. See StreamConsumer for delivery guarantees.
  */
 export async function startConsumer(handlers: MessageHandlers): Promise<never> {
@@ -36,9 +43,9 @@ export async function startConsumer(handlers: MessageHandlers): Promise<never> {
     handlers,
   });
 
-  // ioredis silently resends a read interrupted by a disconnect. Messages in
-  // the lost reply are then only reachable through the pending list.
-  subscriberRedis.on("ready", () => consumer.requestDrain());
+  // After a disconnect, messages in a lost reply are only reachable through the
+  // pending list.
+  subscriberRedis.on("ready", () => consumer.requestCatchUp());
 
   const discover = async () => {
     try {
