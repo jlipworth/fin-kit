@@ -134,15 +134,16 @@ Returns `FedProbabilityResult` with:
 An exact 25bp multiple puts all the probability on the lower bracket.
 
 A new target takes effect the day after the meeting, so the contract for the following
-month settles entirely at the new rate. When `next_month_futures_price` is supplied it is the
-only price used. Otherwise the post-meeting rate is backed out of the meeting month's own
+month settles entirely at the new rate. When `next_month_futures_price` is supplied and at most
+10 days of the month are left after the meeting, it is the only price used. Otherwise the post-meeting rate is backed out of the meeting month's own
 contract, which multiplies any noise in the price by `days in month / days left`. For a
 meeting on the 30th, half a basis point becomes 15.5bp. A meeting on the last day of the month
 fails without the next month's price.
 
-Do not supply it when the following month has a meeting too: its average then mixes two
-decisions. Meetings are about six weeks apart, so this only happens after a meeting well
-before month-end, where the meeting month's own contract is reliable.
+The price can always be supplied. When the following month has a meeting too, its average mixes
+two decisions, but scheduled meetings are about six weeks apart. That case therefore only
+follows a meeting with more than 10 days left, where the meeting month's own contract is
+reliable and is used instead.
 
 A result also fails when:
 - a date is unset or the meeting is before `valuation_date`. A meeting on that day counts as
@@ -167,8 +168,7 @@ auto calculate_cumulative_fed_probabilities(
 ```
 
 `next_month_futures_prices` is empty or parallel to `meetings`. A price for a month in which
-another of the `meetings` falls is not used, so list every scheduled meeting. Each meeting
-starts from the rate implied after the previous one. A meeting that fails, including one before
+another of the `meetings` falls is never used. Each meeting starts from the rate implied after the previous one. A meeting that fails, including one before
 `valuation_date`, leaves the rate path and the totals unchanged, so `current_target_rate` must
 already reflect past meetings. The year-end totals cover meetings in the valuation date's calendar
 year; `implied_terminal_rate` covers all of them.

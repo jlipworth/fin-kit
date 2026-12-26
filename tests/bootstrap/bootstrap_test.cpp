@@ -361,6 +361,26 @@ TEST(FedProbabilityTest, CumulativeSkipsNextMonthContractsThatSpanAMeeting) {
     EXPECT_NEAR(result.total_expected_cuts_by_year_end, 2.0, 1e-8);
 }
 
+TEST(FedProbabilityTest, EarlyMeetingKeepsItsOwnContract) {
+    // May holds and June cuts 25bp, but only the May meeting is listed. June's contract
+    // averages both sides of its own meeting, so reading it would show a 10bp cut in May.
+    const ql::Date meeting(7, ql::May, 2025);
+    const ql::Date valuation(1, ql::May, 2025);
+    const double may = fed_funds_price(0.0433, 0.0433, 7, 31);
+    const double june = fed_funds_price(0.0433, 0.0408, 18, 30);
+    const auto single = calculate_fed_probability(may, meeting, 0.0433, valuation, june);
+    ASSERT_TRUE(single.success) << single.error_message;
+    EXPECT_NEAR(single.expected_move_bps, 0.0, 1e-8);
+
+    // The last listed meeting is exposed the same way: 10 December 2025, then January 28
+    const double december = fed_funds_price(0.0383, 0.0358, 10, 31);
+    const double january = fed_funds_price(0.0358, 0.0333, 28, 31);
+    const auto last = calculate_cumulative_fed_probabilities(
+        {december}, {{ql::Date(10, ql::December, 2025), true, std::nullopt}}, 0.0383,
+        ql::Date(1, ql::December, 2025), {january});
+    EXPECT_NEAR(last.implied_terminal_rate, 0.0358, 1e-10);
+}
+
 TEST(FedProbabilityTest, FuturesPriceConversionRejectsMissingPrices) {
     EXPECT_NEAR(implied_rate_from_ff_futures(95.67), 0.0433, 1e-15);
     EXPECT_NEAR(implied_rate_from_ff_futures(100.25), -0.0025, 1e-15);

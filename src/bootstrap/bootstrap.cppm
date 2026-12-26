@@ -454,19 +454,19 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
 /// Calculate Fed probabilities from Fed Funds futures and the current target rate
 ///
 /// A new target takes effect the day after the meeting. The post-meeting rate comes from:
-/// - `next_month_futures_price` when supplied: with no meeting in that month, the whole
-///   contract settles at the new rate. Leave it out if the next month has a meeting of its
-///   own, since its average then mixes two decisions
-///   (`calculate_cumulative_fed_probabilities` does this from its meeting list).
+/// - `next_month_futures_price` when supplied and at most 10 days of the month are left after
+///   the meeting: with no meeting in the next month, its whole contract settles at the new
+///   rate.
 /// - otherwise the meeting month's own contract, `ff_futures_price`, after removing the days
 ///   up to the meeting at `current_target_rate`. This divides by the days left in the month,
 ///   so noise in the price grows by days_in_month / days_left: 31 times for a meeting on the
 ///   30th. On the last day of the month nothing is left and the result has
 ///   `success == false`.
 ///
-/// The two cases complement each other. Scheduled meetings are about six weeks apart, so a
-/// next month with its own meeting only follows a meeting well before month-end (18 June and
-/// 30 July 2025, say), for which the meeting month's contract is well conditioned.
+/// The 10-day limit makes it safe to always pass the next month's price. Scheduled meetings
+/// are about six weeks apart, so a next month with its own meeting, whose average mixes two
+/// decisions, only follows a meeting with more days left (18 June and 30 July 2025, say). The
+/// meeting month's contract is well conditioned there.
 ///
 /// The result also has `success == false` if:
 /// - a date is unset, or the meeting is before `valuation_date` (the day itself is allowed:
@@ -481,6 +481,7 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
     const ql::Date& valuation_date,
     optional<double> next_month_futures_price = std::nullopt) -> FedProbabilityResult {
     constexpr double max_move = 0.05;
+    constexpr int late_meeting_days = 10;
 
     FedProbabilityResult result;
     result.meeting_date = meeting_date;
@@ -496,14 +497,15 @@ auto implied_rate_from_ff_futures(double futures_price) -> double {
         }
         finkit::types::require_rate(current_target_rate, "Current target rate");
 
+        // Days up to and including the meeting (current rate) vs after it (new rate)
+        const int days_in_month = ql::Date::endOfMonth(meeting_date).dayOfMonth();
+        const int days_before = meeting_date.dayOfMonth();
+        const int days_after = days_in_month - days_before;
+
         double post_rate = 0.0;
-        if (next_month_futures_price) {
+        if (next_month_futures_price && days_after <= late_meeting_days) {
             post_rate = implied_rate_from_ff_futures(*next_month_futures_price);
         } else {
-            // Days up to and including the meeting (current rate) vs after it (new rate)
-            const int days_in_month = ql::Date::endOfMonth(meeting_date).dayOfMonth();
-            const int days_before = meeting_date.dayOfMonth();
-            const int days_after = days_in_month - days_before;
             if (days_after == 0) {
                 throw std::invalid_argument(
                     "Month-end meeting: the next month's futures price is required");
@@ -558,9 +560,9 @@ struct CumulativeFedProbabilities {
 };
 
 /// `next_month_futures_prices` is either empty or parallel to `meetings`: the contract for the
-/// month after each meeting, preferred over the meeting month's own (see
-/// `calculate_fed_probability`). One for a month in which another of the `meetings` falls is
-/// not used, so list every scheduled meeting.
+/// month after each meeting, preferred over the meeting month's own for late-month meetings
+/// (see `calculate_fed_probability`). One for a month in which another of the `meetings`
+/// falls is never used.
 ///
 /// A meeting that cannot be resolved, including one before `valuation_date`, is reported with
 /// `success == false` and leaves the rate path and the totals unchanged. `current_target_rate`
