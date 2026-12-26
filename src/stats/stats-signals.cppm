@@ -87,11 +87,15 @@ private:
     std::vector<double> ranks_y_;
 };
 
-/// Autocorrelation at lag < data.size(), given the moments of data. 0 if data is constant.
+/// Autocorrelation at lag < data.size(), given the moments of data. 0 if data is constant,
+/// NaN if it is not finite or its variance overflows.
 inline auto autocorrelation(std::span<const double> data, size_t lag,
                             const CentralMoments& moments) -> double {
     if (is_negligible_variance(moments.m2 / static_cast<double>(data.size()), moments.mean())) {
         return 0.0;
+    }
+    if (!std::isfinite(moments.m2)) {
+        return QUIET_NAN;
     }
 
     const auto n_pairs = static_cast<Eigen::Index>(data.size() - lag);
@@ -264,9 +268,11 @@ auto rolling_ic(span<const double> signals, span<const double> returns,
 /// Analyze signal decay over multiple horizons
 /// @param signals Signal values
 /// @param returns_matrix Returns at each horizon: returns_matrix[horizon_idx][time_idx]
+///        Rows may differ in length from signals: longer horizons naturally have fewer
+///        forward returns. Both statistics then use the common prefix.
 /// @param horizons Forward periods to analyze (e.g., {1, 2, 5, 10, 21})
 /// @return One entry per horizon that has a row in returns_matrix; all vectors have
-///         the same length
+///         the same length. The IC is NaN if fewer than 2 signals have a return.
 auto analyze_signal_decay(span<const double> signals, const vector<vector<double>>& returns_matrix,
                           span<const int> horizons) -> SignalDecay {
     SignalDecay result;
@@ -274,12 +280,15 @@ auto analyze_signal_decay(span<const double> signals, const vector<vector<double
     const size_t n_horizons = std::min(horizons.size(), returns_matrix.size());
     for (size_t h = 0; h < n_horizons; ++h) {
         const auto& rets = returns_matrix[h];
+        const size_t overlap = std::min(signals.size(), rets.size());
         result.horizons.push_back(horizons[h]);
-        result.ic_by_horizon.push_back(calculate_ic(signals, rets));
+        result.ic_by_horizon.push_back(
+            overlap < 2 ? detail::QUIET_NAN
+                        : calculate_ic(signals.first(overlap), span(rets).first(overlap)));
 
         // Calculate signal-weighted cumulative return
         double cum_ret = 0.0;
-        for (size_t i = 0; i < signals.size() && i < rets.size(); ++i) {
+        for (size_t i = 0; i < overlap; ++i) {
             cum_ret += signals[i] * rets[i];
         }
         result.cumulative_return.push_back(cum_ret);

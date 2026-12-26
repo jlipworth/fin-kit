@@ -43,14 +43,21 @@ constexpr auto resync_interval(size_t window) -> size_t {
     return std::max(RESYNC_INTERVAL, window);
 }
 
-/// Up to this window size, third and fourth moments are always computed directly: that
-/// is about as cheap as updating them, and rounding errors of the updates grow fastest
-/// (relative to the moments) in small windows.
-constexpr size_t MAX_DIRECT_WINDOW = 16;
+/// Resync once mean_offset^2 exceeds this multiple of the variance, i.e. once the mean is
+/// 100 standard deviations away from the anchor: deviations from the mean are then small
+/// differences of large offsets.
+constexpr double MAX_ANCHOR_DRIFT = 1e4;
 
-/// Resync once mean_offset^2 exceeds this multiple of the variance: deviations from the
-/// mean are then small differences of large offsets from an outdated anchor.
-constexpr double MAX_ANCHOR_DRIFT = 1e6;
+/// True when an incrementally updated sum of squared deviations m2 (of count values with
+/// the given mean - anchor) has to be recomputed exactly. The one rule for all sliding
+/// second moments. peak_m2 is the largest m2 (>= the current one) since the last exact
+/// computation.
+inline auto has_lost_precision(double m2, double peak_m2, double mean_offset,
+                               size_t count) -> bool {
+    // Phrased so that NaN counts as lost, including Inf - Inf for an infinite m2
+    return !(m2 - CANCELLATION_RATIO * peak_m2 >= 0.0 &&
+             mean_offset * mean_offset * static_cast<double>(count) <= MAX_ANCHOR_DRIFT * m2);
+}
 
 /// True when a variance is indistinguishable from rounding noise at the given level.
 /// Scale-aware, so genuinely low-volatility series are not mistaken for constants.
@@ -175,7 +182,7 @@ public:
             m_.anchor = x;
         }
         include(x - m_.anchor);
-        finish_update();
+        update_peaks();
     }
 
     /// Slide the window: old_val leaves, new_val enters
@@ -185,9 +192,6 @@ public:
         if (nonfinite_.any()) {
             stale_ = true;
             return;
-        }
-        if constexpr (HIGHER) {
-            stale_ = stale_ || count_ <= MAX_DIRECT_WINDOW;
         }
         if (stale_) {
             return; // Awaiting resync
@@ -209,7 +213,7 @@ public:
             m_.m2 += delta * ((x_new - m_.mean_offset) + dev_old);
         }
         ++updates_;
-        finish_update();
+        update_peaks();
     }
 
     [[nodiscard]] auto needs_resync() const -> bool {
@@ -218,17 +222,13 @@ public:
         }
         // Errors of the higher moments compound quickly, so refresh those once per window
         const size_t interval = HIGHER ? count_ : resync_interval(count_);
-        if (stale_ || updates_ >= interval || !std::isfinite(m_.mean_offset) ||
-            !std::isfinite(m_.m2) || m_.m2 < CANCELLATION_RATIO * peak_m2_) {
+        if (stale_ || updates_ >= interval ||
+            has_lost_precision(m_.m2, peak_m2_, m_.mean_offset, count_)) {
             return true;
         }
         if constexpr (HIGHER) {
-            const auto n = static_cast<double>(count_);
-            return !std::isfinite(m_.m3) || !std::isfinite(m_.m4) ||
-                   m_.m4 < CANCELLATION_RATIO * peak_m4_ ||
-                   m_.mean_offset * m_.mean_offset > MAX_ANCHOR_DRIFT * (m_.m2 / n) ||
-                   // Cauchy-Schwarz: m2^2 <= n * m4 for any actual data
-                   m_.m4 * n < m_.m2 * m_.m2 * (1.0 - 1e-6);
+            // m3 cannot overflow before m4 does
+            return !std::isfinite(m_.m4) || m_.m4 < CANCELLATION_RATIO * peak_m4_;
         }
         return false;
     }
@@ -236,6 +236,13 @@ public:
     /// Recompute exactly from the window contents (any order)
     void resync(std::span<const double> window) {
         m_ = central_moments<HIGHER>(window);
+        // Move the anchor to the mean, so that drift starts at zero. Otherwise an outlier at
+        // the front of a large, still growing window would count as drift after every add().
+        const double mean = m_.mean();
+        if (std::isfinite(mean)) {
+            m_.mean_offset -= mean - m_.anchor;
+            m_.anchor = mean;
+        }
         peak_m2_ = m_.m2;
         peak_m4_ = m_.m4;
         updates_ = 0;
@@ -250,6 +257,11 @@ public:
             return QUIET_NAN;
         }
         return nonfinite_.any() ? nonfinite_.sum() : m_.mean();
+    }
+
+    /// x - mean(), without the rounding error of mean(). For windows of finite values.
+    [[nodiscard]] auto deviation(double x) const -> double {
+        return (x - m_.anchor) - m_.mean_offset;
     }
 
     /// Sample variance (n - 1)
@@ -306,16 +318,9 @@ private:
                  4.0 * delta_n * m_.m3;
     }
 
-    void finish_update() {
-        // Not std::max(0.0, x), which would turn NaN into 0 and hide it from needs_resync()
-        if (m_.m2 < 0.0) {
-            m_.m2 = 0.0;
-        }
+    void update_peaks() {
         peak_m2_ = std::max(peak_m2_, m_.m2);
         if constexpr (HIGHER) {
-            if (m_.m4 < 0.0) {
-                m_.m4 = 0.0;
-            }
             peak_m4_ = std::max(peak_m4_, m_.m4);
         }
     }
@@ -430,6 +435,9 @@ private:
 /// non-finite value or the departure of a much larger one makes the running sum
 /// unreliable. The latter is judged by the sum of absolute values: the sum itself may
 /// legitimately be near zero (e.g. +/-1 signals) without any loss of precision.
+///
+/// Within a block rounding errors accumulate: results are accurate to about 1e-9 of the
+/// sum of absolute values (typically far better), except for windows of 1, which are exact.
 inline auto scaled_rolling_sum(std::span<const double> data, size_t window,
                                double divisor) -> std::vector<double> {
     const size_t n = data.size();
@@ -437,6 +445,9 @@ inline auto scaled_rolling_sum(std::span<const double> data, size_t window,
 
     if (n < window || window == 0)
         return result;
+
+    if (window == 1)
+        return {data.begin(), data.end()};
 
     size_t i = window - 1;
     while (i < n) {
@@ -644,7 +655,7 @@ auto rolling_max(span<const double> data, size_t window) -> vector<double> {
 /// Calculate rolling z-score (standardized values)
 ///
 /// 0.0 when the window has no variation; NaN when the standard deviation is
-/// undefined (window < 2, or a non-finite value in the window).
+/// undefined (window < 2, or a non-finite value in the window) or overflows.
 auto rolling_zscore(span<const double> data, size_t window) -> vector<double> {
     const size_t n = data.size();
     vector<double> result(n, detail::QUIET_NAN);
@@ -653,11 +664,12 @@ auto rolling_zscore(span<const double> data, size_t window) -> vector<double> {
         return result;
 
     detail::for_each_window<false>(data, window, [&result, data](size_t i, const auto& moments) {
-        const double mean = moments.mean();
         const double variance = moments.variance();
-        result[i] = detail::is_negligible_variance(variance, mean)
-                        ? 0.0 // No variation
-                        : (data[i] - mean) / std::sqrt(variance);
+        if (detail::is_negligible_variance(variance, moments.mean())) {
+            result[i] = 0.0; // No variation
+        } else if (std::isfinite(variance)) {
+            result[i] = moments.deviation(data[i]) / std::sqrt(variance);
+        }
     });
 
     return result;

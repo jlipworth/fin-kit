@@ -9,7 +9,8 @@
 /// - Malformed input (ragged rows, label/row count mismatch, non-square matrix,
 ///   out-of-range parameter) yields an empty result (size() == 0).
 /// - Correlation and beta are 0 when a series has no variation, and NaN when the
-///   input contains non-finite values. Correlations lie in [-1, 1].
+///   input contains non-finite values or a variance they depend on overflows.
+///   Correlations lie in [-1, 1].
 
 module;
 
@@ -52,7 +53,7 @@ struct PairMoments {
     }
 
     [[nodiscard]] auto correlation() const -> double {
-        if (std::isnan(sxy)) {
+        if (!std::isfinite(sxx) || !std::isfinite(syy) || !std::isfinite(sxy)) {
             return QUIET_NAN;
         }
         if (x_is_constant() || y_is_constant()) {
@@ -63,7 +64,7 @@ struct PairMoments {
 
     /// Slope of y on x
     [[nodiscard]] auto beta() const -> double {
-        if (std::isnan(sxy)) {
+        if (!std::isfinite(sxx) || !std::isfinite(sxy)) {
             return QUIET_NAN;
         }
         return x_is_constant() ? 0.0 : sxy / sxx;
@@ -85,6 +86,15 @@ inline auto pair_moments(std::span<const double> x, std::span<const double> y) -
     return m;
 }
 
+/// Move the anchor to the mean, keeping the rounding remainder as the offset
+inline void recenter(double& anchor, double& mean_offset) {
+    const double mean = anchor + mean_offset;
+    if (std::isfinite(mean)) {
+        mean_offset -= mean - anchor;
+        anchor = mean;
+    }
+}
+
 /// O(1) replacement of one observation pair in a window's moments
 inline void slide_pair(PairMoments& m, double x_old, double y_old, double x_new, double y_new) {
     const auto n = static_cast<double>(m.count);
@@ -98,13 +108,6 @@ inline void slide_pair(PairMoments& m, double x_old, double y_old, double x_new,
 
     m.sxx += dx_new * dx_new - dx_old * dx_old - n * shift_x * shift_x;
     m.syy += dy_new * dy_new - dy_old * dy_old - n * shift_y * shift_y;
-    // Not std::max(0.0, x), which would turn NaN into 0 and hide it from the caller
-    if (m.sxx < 0.0) {
-        m.sxx = 0.0;
-    }
-    if (m.syy < 0.0) {
-        m.syy = 0.0;
-    }
     m.sxy += dx_new * dy_new - dx_old * dy_old - n * shift_x * shift_y;
     m.mean_offset_x += shift_x;
     m.mean_offset_y += shift_y;
@@ -154,11 +157,14 @@ auto rolling_pair_statistic(std::span<const double> x, std::span<const double> y
             peak_syy = std::max(peak_syy, m.syy);
             ++updates;
         }
-        if (stale || updates >= resync_interval(window) ||
-            !std::isfinite(m.sxx + m.syy + m.sxy + m.mean_offset_x + m.mean_offset_y) ||
-            m.sxx < CANCELLATION_RATIO * peak_sxx || m.syy < CANCELLATION_RATIO * peak_syy) {
+        if (stale || updates >= resync_interval(window) || !std::isfinite(m.sxy) ||
+            has_lost_precision(m.sxx, peak_sxx, m.mean_offset_x, window) ||
+            has_lost_precision(m.syy, peak_syy, m.mean_offset_y, window)) {
             const size_t start = i + 1 - window;
             m = pair_moments(x.subspan(start, window), y.subspan(start, window));
+            // Anchor at the means: an outlying first value would count as drift
+            recenter(m.anchor_x, m.mean_offset_x);
+            recenter(m.anchor_y, m.mean_offset_y);
             peak_sxx = m.sxx;
             peak_syy = m.syy;
             updates = 0;
