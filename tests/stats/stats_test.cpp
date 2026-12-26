@@ -1028,6 +1028,13 @@ TEST(OverflowedVariance, IsUndefinedRatherThanUnrelated) {
     EXPECT_TRUE(std::isnan(calculate_autocorrelation(Series{8e153, 8e153, -8e153, -8e153}, 1)));
     // The slope of an overflowing y on an ordinary x is representable
     EXPECT_NEAR(rolling_beta(x, y, 4)[3] / 1e200, 1.1, 1e-14);
+    // ...unless the covariance overflows as well
+    EXPECT_TRUE(
+        std::isnan(rolling_beta(Series{1e250, -1e250, 2e250}, Series{1e100, -1e100, 2e100}, 3)[2]));
+    // Overflowed risk is unknown, not absent or infinitely large
+    EXPECT_TRUE(std::isnan(sharpe_ratio(x)));
+    EXPECT_TRUE(std::isnan(sortino_ratio(Series{-1e200, -3e200})));
+    EXPECT_TRUE(std::isnan(calculate_return_metrics(x).sharpe_ratio));
 }
 
 // ============================================================================

@@ -86,6 +86,15 @@ inline auto pair_moments(std::span<const double> x, std::span<const double> y) -
     return m;
 }
 
+/// Move the anchor to the mean, keeping the rounding remainder as the offset
+inline void recenter(double& anchor, double& mean_offset) {
+    const double mean = anchor + mean_offset;
+    if (std::isfinite(mean)) {
+        mean_offset -= mean - anchor;
+        anchor = mean;
+    }
+}
+
 /// O(1) replacement of one observation pair in a window's moments
 inline void slide_pair(PairMoments& m, double x_old, double y_old, double x_new, double y_new) {
     const auto n = static_cast<double>(m.count);
@@ -153,6 +162,9 @@ auto rolling_pair_statistic(std::span<const double> x, std::span<const double> y
             has_lost_precision(m.syy, peak_syy, m.mean_offset_y, window)) {
             const size_t start = i + 1 - window;
             m = pair_moments(x.subspan(start, window), y.subspan(start, window));
+            // Anchor at the means: an outlying first value would count as drift
+            recenter(m.anchor_x, m.mean_offset_x);
+            recenter(m.anchor_y, m.mean_offset_y);
             peak_sxx = m.sxx;
             peak_syy = m.syy;
             updates = 0;

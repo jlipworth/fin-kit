@@ -28,9 +28,9 @@ namespace finkit::stats::detail {
 /// Per-period risk below this is treated as zero
 constexpr double MIN_RISK = 1e-10;
 
-/// reward / risk, 0 if there is no risk; NaN propagates
+/// reward / risk, 0 if there is no risk; NaN propagates, and overflowed risk is NaN
 inline auto risk_ratio(double reward, double risk) -> double {
-    if (std::isnan(reward) || std::isnan(risk)) {
+    if (std::isnan(reward) || !std::isfinite(risk)) {
         return QUIET_NAN;
     }
     return risk < MIN_RISK ? 0.0 : reward / risk;

@@ -203,6 +203,7 @@ NaN in the returns (at least 2 observations) makes every statistic NaN.
 Wealth at or below 0 is a total loss: nothing compounds from there, so later returns
 change neither `total_return` nor `max_drawdown`, and the CAGR is -100%. A loss beyond
 -100% keeps its size: `{-1.5, -3.0}` has a total return of -1.5 and a drawdown of 1.5.
+The Sharpe and Sortino ratios are NaN if the risk overflows.
 `max_drawdown` is also NaN if an infinite return or overflow makes wealth non-finite.
 
 ## Usage
