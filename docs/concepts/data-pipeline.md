@@ -77,7 +77,7 @@ The DataStore provides unified access to TimescaleDB. Market data is populated b
 | `bonds_prices` | Bond prices | cusip, as_of, clean_price |
 | `futures_treasury` | Treasury futures | contract_code, price, delivery dates |
 | `fx_spot` | FX spot rates | base_ccy, quote_ccy, mid/bid/ask |
-| `fx_forwards` | FX forwards | tenor, forward_points, outright |
+| `fx_forwards` | FX forwards | tenor, forward_points_mid, outright_mid |
 | `reference_fomc_meetings` | FOMC dates | meeting_date, has_press_conference |
 | `reference_holidays` | Holiday calendars | calendar, holiday_date |
 
@@ -98,7 +98,7 @@ Input data should meet these standards:
 | `runs` | Run metadata | run_id, name, status, config |
 | `trades` | Executed trades | run_id, timestamp, symbol, side, price |
 | `equity` | Portfolio NAV curve | run_id, timestamp, nav, drawdown |
-| `orders` | Submitted orders | run_id, order_id, status, fill_price |
+| `orders` | Submitted orders | run_id, order_id, status, avg_fill_price |
 | `positions` | Position snapshots | run_id, timestamp, symbol, quantity |
 | `risk_events` | Risk breaches | run_id, limit_name, breach_amount |
 | `signals` | Strategy signals | run_id, signal_name, strength |

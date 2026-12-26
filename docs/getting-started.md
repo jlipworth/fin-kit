@@ -105,14 +105,6 @@ cmake --build build/build/Release
 ctest --test-dir build/build/Release --output-on-failure
 ```
 
-## Example Application: Bond Basis Analyzer
-
-For a more complete example, see the [bond_basis application](../apps/bond_basis/README.md) which demonstrates:
-
-- Loading market data from TimescaleDB
-- Running financial calculations
-- Using the analysis module
-
 ## Next Steps
 
 1. **[Loading Market Data](guides/loading-market-data.md)** - How to query market data from TimescaleDB

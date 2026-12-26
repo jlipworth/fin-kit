@@ -278,6 +278,25 @@ default_timezone = "UTC"
     EXPECT_EQ(cfg->backtest.default_timezone, "UTC");
 }
 
+TEST_F(ConfigFileTest, PortMayBeQuotedButMustBeValid) {
+    const auto port = [this](std::string_view value) {
+        const auto cfg = load_config(write("[database]\nport = " + std::string{value} + "\n"));
+        return cfg ? cfg->database.port : -1;
+    };
+    EXPECT_EQ(port("\"5433\""), 5433);
+    EXPECT_EQ(port("5433"), 5433);
+    // Out of range or not a port at all: warned about, like TSDB_PORT
+    for (const auto* value : {"0", "70000", "-1", "5433.5", "true", "\"abc\""}) {
+        EXPECT_EQ(port(value), 5432) << value;
+    }
+}
+
+TEST_F(ConfigFileTest, DatabaseNameDefaultsToFinkit) {
+    const auto cfg = load_config(write("[database]\nhost = \"db.local\"\n"));
+    ASSERT_TRUE(cfg);
+    EXPECT_EQ(cfg->database.database, "finkit"); // libpq would use the user name
+}
+
 TEST_F(ConfigFileTest, MissingFileReturnsNullopt) {
     EXPECT_FALSE(load_config(dir_ / "absent.toml"));
 }

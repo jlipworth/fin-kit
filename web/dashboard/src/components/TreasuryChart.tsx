@@ -1,10 +1,15 @@
 import { useEffect, useRef } from "react";
-import { createChart, type IChartApi, type ISeriesApi, type LineData, type Time } from "lightweight-charts";
+import {
+  createChart, type IChartApi, type ISeriesApi, type LineData, type Time, type WhitespaceData,
+} from "lightweight-charts";
 import { formatPrice, SeriesFeed, type PricePoint, type SeriesPoint } from "../lib/series";
 
 export type HistoryPoint = PricePoint;
 
 const toLineData = ({ time, value }: SeriesPoint): LineData<Time> => ({ time: time as Time, value });
+
+const toSeriesPoints = (data: LineData<Time> | WhitespaceData<Time>): SeriesPoint[] =>
+  "value" in data ? [{ time: data.time as number, value: data.value }] : [];
 
 interface TreasuryChartProps {
   latest: PricePoint | undefined;
@@ -61,12 +66,13 @@ export function TreasuryChart({ latest, history, label, dimmed }: TreasuryChartP
     };
   }, []);
 
-  // Seed the series once from tRPC history, whenever that arrives. Live points
-  // usually arrive first; setData() replaces them, so the feed merges them in.
+  // Add tRPC history whenever some arrives: at first, and after a reconnect.
+  // setData() replaces the live points, so the feed merges them in.
   useEffect(() => {
-    if (!seriesRef.current) return;
-    const points = feedRef.current.history(history);
-    if (points) seriesRef.current.setData(points.map(toLineData));
+    const series = seriesRef.current;
+    if (!series) return;
+    const points = feedRef.current.history(history, series.data().flatMap(toSeriesPoints));
+    if (points) series.setData(points.map(toLineData));
   }, [history]);
 
   // Depend on the values: `latest` is a new object on every render, including

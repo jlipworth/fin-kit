@@ -67,9 +67,26 @@ public:
 ## Complete Example: Moving Average Crossover
 
 ```cpp
-class MACrossoverStrategy : public IStrategy {
+#include <memory>
+#include <ql/quantlib.hpp>
+#include <spdlog/spdlog.h>
+#include <string>
+#include <vector>
+
+import finkit.backtest;
+import finkit.trading;
+import finkit.types;
+
+namespace ql = QuantLib;
+using namespace finkit::backtest;
+using namespace finkit::trading;
+using namespace finkit::types;
+using std::string;
+using std::vector;
+
+class MyCrossoverStrategy : public IStrategy {
 public:
-    MACrossoverStrategy(string symbol, int fast_period, int slow_period)
+    MyCrossoverStrategy(string symbol, int fast_period, int slow_period)
         : symbol_(std::move(symbol)),
           fast_period_(fast_period),
           slow_period_(slow_period) {}
@@ -165,13 +182,9 @@ private:
 
 ## Using the Strategy
 
+In the same file:
+
 ```cpp
-#include <memory>
-
-import finkit.backtest;
-
-using namespace finkit::backtest;
-
 auto run_backtest() -> BacktestResult {
     // Configure backtest
     BacktestConfig config{
@@ -192,7 +205,7 @@ auto run_backtest() -> BacktestResult {
     engine.set_data_feed(std::move(feed));
 
     // Add strategy
-    auto strategy = std::make_unique<MACrossoverStrategy>("SPY", 10, 50);
+    auto strategy = std::make_unique<MyCrossoverStrategy>("SPY", 10, 50);
     engine.add_strategy(std::move(strategy));
 
     // Run

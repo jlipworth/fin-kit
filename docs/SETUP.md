@@ -38,7 +38,7 @@ See [LOCAL_SERVICES.md](LOCAL_SERVICES.md) for the exact commands and checks.
 
 ```bash
 # Install Homebrew packages
-brew install llvm boost ninja
+brew install llvm boost cmake ninja
 
 # Install uv (Python package manager)
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -54,7 +54,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
 
 # Install packages
-brew install llvm boost ninja
+brew install llvm boost cmake ninja
 
 # Install uv
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -87,6 +87,13 @@ use the source build below instead.
 ./scripts/build-quantlib.sh
 ```
 
+On macOS with the macOS 27 SDK and LLVM 22, the build stops with `use of undeclared identifier
+'DBL_MIN'`. Build against the previous SDK instead:
+
+```bash
+SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk ./scripts/build-quantlib.sh
+```
+
 This builds QuantLib 1.40 with LLVM's toolchain and installs to `~/.local/quantlib-llvm/`.
 
 **Environment variables:**
@@ -110,7 +117,7 @@ CC=/opt/homebrew/opt/llvm/bin/clang \
 CXX=/opt/homebrew/opt/llvm/bin/clang++ \
 LDFLAGS="-L/opt/homebrew/opt/llvm/lib/c++ -Wl,-rpath,/opt/homebrew/opt/llvm/lib/c++" \
 uv run conan install . --build=missing -of=build \
-  -s compiler=clang -s compiler.version=21 -s compiler.cppstd=20 -s compiler.libcxx=libc++
+  -s:a compiler=clang -s:a compiler.version=21 -s:a compiler.cppstd=20 -s:a compiler.libcxx=libc++
 ```
 
 **Linux:**
@@ -120,8 +127,11 @@ CC="${LLVM_PREFIX}/bin/clang" \
 CXX="${LLVM_PREFIX}/bin/clang++" \
 LDFLAGS="-L${LLVM_PREFIX}/lib -Wl,-rpath,${LLVM_PREFIX}/lib" \
 uv run conan install . --build=missing -of=build \
-  -s compiler=clang -s compiler.version=21 -s compiler.cppstd=20 -s compiler.libcxx=libc++
+  -s:a compiler=clang -s:a compiler.version=21 -s:a compiler.cppstd=20 -s:a compiler.libcxx=libc++
 ```
+
+`-s:a` applies the settings to Conan's build profile as well. The detected profile may name a
+newer compiler than the locked Conan version accepts, such as LLVM 22 or Apple clang 21.
 
 This builds libpqxx, spdlog, and fmt from source (no pre-built binaries exist for this toolchain).
 
@@ -183,6 +193,25 @@ FINKIT_TEST_TSDB_URL=postgres://finkit:finkit@127.0.0.1:15432/finkit bun test
 docker rm -f -v finkit-test-redis finkit-test-tsdb
 ```
 
+### 2.7 Run the Dashboard (optional)
+
+Needs Docker and [Bun](https://bun.sh). Run each of these in its own terminal, from the
+repository root:
+
+```bash
+docker compose up -d                                         # Redis
+(cd web/server && bun install && bun run start)              # Web server, port 3000
+(cd web/dashboard && bun install && bun run dev)             # http://localhost:5173
+(cd adapters/mock && uv run publish_mock_data.py)            # Simulated prices
+./build/build/Release/services/finkit-stream/finkit-stream   # Calculations (optional)
+```
+
+Install `web/server` first: the dashboard uses its types. The web server saves and serves history
+only if `TSDB_HOST` is set (see [TimescaleDB connection](#timescaledb-connection)). Bun reads
+`.env` from `web/server`, not from the repository root, so set `WEB_HOST`, `WEB_PORT`, `REDIS_*`
+and `TSDB_*` there or in the shell. The dashboard's development server expects the web server on
+port 3000.
+
 ## Dependencies
 
 | Dependency | Source | Notes |
@@ -191,6 +220,8 @@ docker rm -f -v finkit-test-redis finkit-test-tsdb
 | uv | curl install | Python package manager |
 | LLVM Clang 21+ | Homebrew/Linuxbrew | Required for C++20 modules |
 | Boost | Homebrew/Linuxbrew | Headers required by QuantLib |
+| CMake | Homebrew/Linuxbrew | |
+| Bun | [bun.sh](https://bun.sh) | Web server and dashboard only |
 | Ninja | Homebrew/Linuxbrew | Required for C++20 module scanning |
 | QuantLib 1.40 | Built from source | Must use LLVM libc++ |
 | libpqxx | Conan (built) | PostgreSQL/TimescaleDB client |

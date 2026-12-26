@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useStream } from "./hooks/useStream";
 import { TreasuryChart, type HistoryPoint } from "./components/TreasuryChart";
 import { StatusBar } from "./components/StatusBar";
@@ -40,6 +40,15 @@ function InstrumentPanel({ code, label, latest, connected }: InstrumentPanelProp
     },
   );
 
+  // Messages sent while disconnected never reach this page; read them from history.
+  const { refetch } = historyQuery;
+  const hasConnected = useRef(false);
+  useEffect(() => {
+    if (!connected) return;
+    if (hasConnected.current) void refetch();
+    hasConnected.current = true;
+  }, [connected, refetch]);
+
   const history = useMemo<HistoryPoint[] | undefined>(
     () =>
       historyQuery.data
@@ -75,6 +84,7 @@ export default function App() {
     <div className="app">
       <header className="app-header">
         <h1>fin-kit Dashboard</h1>
+        <span>Times in UTC</span>
         <StatusBar connected={connected} heartbeats={heartbeats} />
       </header>
       <main className="chart-grid">

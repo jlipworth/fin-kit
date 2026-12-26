@@ -1,7 +1,7 @@
 // The dashboard package has no test runner, so its pure chart logic is tested here.
 import { describe, expect, test } from "bun:test";
 import {
-  bufferLivePoint, formatPrice, mergeSeries, SeriesFeed, toSeriesPoint, type SeriesPoint,
+  formatPrice, mergeSeries, SeriesFeed, toSeriesPoint, type SeriesPoint,
 } from "../../dashboard/src/lib/series";
 
 describe("toSeriesPoint", () => {
@@ -24,19 +24,6 @@ describe("formatPrice", () => {
     for (const price of ["", "abc", "NaN", "Infinity", undefined as unknown as string]) {
       expect(formatPrice(price)).toBeNull();
     }
-  });
-});
-
-describe("bufferLivePoint", () => {
-  test("keeps the latest point per second, up to the limit", () => {
-    const buffer: SeriesPoint[] = [];
-    for (const [time, value] of [[1, 1], [1, 1.5], [2, 2], [2, 2.5], [2, 2.7], [3, 3]]) {
-      bufferLivePoint(buffer, { time, value }, 2);
-    }
-    expect(buffer).toEqual([
-      { time: 2, value: 2.7 },
-      { time: 3, value: 3 },
-    ]);
   });
 });
 
@@ -71,30 +58,37 @@ describe("SeriesFeed", () => {
   const point = (time: number) => ({ price: `${time}`, timestamp: time * 1_000 });
   const times = (points: SeriesPoint[] | null) => points?.map((p) => p.time);
 
-  test("shows history that arrives after a failed request, with the live points so far", () => {
+  const shown = (...times: number[]) => times.map((time) => ({ time, value: time }));
+
+  test("shows history that arrives late, with the live points so far", () => {
     const feed = new SeriesFeed();
     feed.live(point(10));
-    expect(feed.history(undefined)).toBeNull(); // the first request failed
+    expect(feed.history(undefined, shown(10))).toBeNull(); // the first request failed
     feed.live(point(11));
-    expect(times(feed.history([point(8), point(9)]))).toEqual([8, 9, 10, 11]); // a refetch
+    expect(times(feed.history([point(8), point(9)], shown(10, 11)))).toEqual([8, 9, 10, 11]);
     expect(feed.live(point(12))?.time).toBe(12);
   });
 
-  test("shows history that arrives after an empty response", () => {
+  test("fills the gap left by a lost connection", () => {
     const feed = new SeriesFeed();
-    expect(feed.history([])).toBeNull();
-    expect(times(feed.history([point(8)]))).toEqual([8]);
+    feed.history([point(1), point(2)], []);
+    feed.live(point(3));
+    feed.live(point(7)); // reconnected
+    const refetched = [3, 4, 5, 6].map(point); // not yet including the newest
+    expect(times(feed.history(refetched, shown(1, 2, 3, 7)))).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(feed.live(point(6))).toBeNull();
+    expect(feed.live(point(8))?.time).toBe(8);
   });
 
-  test("shows history once", () => {
+  test("leaves the chart alone when history has nothing new", () => {
     const feed = new SeriesFeed();
-    feed.history([point(8)]);
-    expect(feed.history([point(8), point(9)])).toBeNull();
+    expect(feed.history([], [])).toBeNull();
+    expect(feed.history([point(8)], shown(8, 9))).toBeNull();
   });
 
   test("skips stale live points", () => {
     const feed = new SeriesFeed();
-    feed.history([point(8)]);
+    feed.history([point(8)], []);
     expect(feed.live(point(7))).toBeNull();
     expect(feed.live(point(8))?.time).toBe(8);
   });
@@ -105,7 +99,7 @@ describe("SeriesFeed", () => {
     const feed = new SeriesFeed();
     expect(feed.live(microseconds)).toBeNull();
     expect(feed.live(point(now))?.time).toBe(now);
-    expect(times(new SeriesFeed().history([microseconds, point(now)]))).toEqual([now]);
+    expect(times(new SeriesFeed().history([microseconds, point(now)], []))).toEqual([now]);
     // The publisher's clock may be somewhat ahead of the browser's.
     expect(feed.live(point(now + 60))?.time).toBe(now + 60);
   });

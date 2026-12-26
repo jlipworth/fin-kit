@@ -33,21 +33,7 @@ export function formatPrice(price: string): string | null {
 }
 
 /**
- * Append a live point to a buffer in ascending time order, keeping only the
- * latest point per second and at most `max` points.
- */
-export function bufferLivePoint(buffer: SeriesPoint[], point: SeriesPoint, max: number) {
-  if (buffer[buffer.length - 1]?.time === point.time) {
-    buffer[buffer.length - 1] = point;
-    return;
-  }
-  buffer.push(point);
-  if (buffer.length > max) buffer.shift();
-}
-
-/**
- * Merge history with live points received while it was loading, into the
- * strictly ascending order the chart requires. Where several points share a
+ * Merge history with the points already shown, into the strictly ascending order the chart requires. Where several points share a
  * second the latest wins, and live wins over history.
  */
 export function mergeSeries(history: PricePoint[], live: SeriesPoint[]): SeriesPoint[] {
@@ -60,14 +46,9 @@ export function mergeSeries(history: PricePoint[], live: SeriesPoint[]): SeriesP
   return [...byTime].map(([time, value]) => ({ time, value })).sort((a, b) => a.time - b.time);
 }
 
-/** Live points (one per second) kept in case history is still to come. */
-const MAX_BUFFERED_POINTS = 10_000;
-
 /** Decides what a chart shows as live points and history arrive in any order. */
 export class SeriesFeed {
   private lastTime = 0;
-  private seeded = false;
-  private buffer: SeriesPoint[] = [];
 
   /** Accept a live point. Returns the point to append to the chart, or null. */
   live(price: PricePoint): SeriesPoint | null {
@@ -75,22 +56,19 @@ export class SeriesFeed {
     // The chart throws on out-of-order times; skip stale points.
     if (!point || point.time < this.lastTime) return null;
     this.lastTime = point.time;
-    if (!this.seeded) bufferLivePoint(this.buffer, point, MAX_BUFFERED_POINTS);
     return point;
   }
 
   /**
-   * Accept a history response, or undefined if there is none. Returns the points
-   * to replace the chart's with, or null. Only the first with any points is
-   * used; until then a later request may still succeed, so live points are kept.
+   * Accept a history response, or undefined if there is none, given the points
+   * `shown` in the chart. Returns the points to replace them with, or null if
+   * the response adds none. It adds some at first, and after an interruption.
    */
-  history(history: PricePoint[] | undefined): SeriesPoint[] | null {
-    if (this.seeded || !history?.length) return null;
-    const points = mergeSeries(history, this.buffer);
-    if (points.length === 0) return null;
-    this.seeded = true;
-    this.buffer = [];
-    this.lastTime = points[points.length - 1].time;
+  history(history: PricePoint[] | undefined, shown: SeriesPoint[]): SeriesPoint[] | null {
+    if (!history?.length) return null;
+    const points = mergeSeries(history, shown);
+    if (points.length === shown.length) return null;
+    this.lastTime = Math.max(this.lastTime, points[points.length - 1].time);
     return points;
   }
 }

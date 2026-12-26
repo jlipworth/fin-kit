@@ -73,7 +73,7 @@ struct BacktestConfig {
     // Risk config (see risk section below)
     RiskConfig risk;
 
-    // Persistence
+    // Persistence (not implemented yet: these have no effect)
     bool persist_trades{true};
     bool persist_equity{true};
     bool persist_positions{true};
@@ -305,7 +305,8 @@ int main() {
     auto store = create_data_store(config);
 
     // Configure backtest
-    BacktestConfig bt_config{
+    // Qualified, because finkit::data has a BacktestConfig too
+    finkit::backtest::BacktestConfig bt_config{
         .start_date = ql::Date(1, ql::January, 2023),
         .end_date = ql::Date(31, ql::December, 2023),
         .initial_capital = 1000000.0,

@@ -5,6 +5,7 @@ module;
 #include <charconv>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -49,6 +50,7 @@ struct DatabaseConfig {
     string connection_string; // optional override — takes precedence if set
 };
 
+// Loaded but not applied: pass the level to finkit::core::set_log_level yourself.
 struct LoggingConfig {
     string level{"info"};
 };
@@ -148,10 +150,16 @@ auto load_config(const fs::path& path) -> optional<Config> {
         if (auto db = tbl["database"].as_table()) {
             if (auto p = db->get("host"))
                 cfg.database.host = p->value_or(string{});
-            if (auto p = db->get("port"))
-                cfg.database.port = p->value_or(5432);
-            if (auto p = db->get("database"))
-                cfg.database.database = p->value_or(string{"finkit"});
+            if (auto p = db->get("port")) {
+                const auto text = p->value_exact<string>();
+                const auto number = p->value_exact<int64_t>();
+                if (auto port = parse_port(number ? std::to_string(*number) : text.value_or("")))
+                    cfg.database.port = *port;
+                else
+                    spdlog::warn("Invalid port in {}, using default {}", path.string(),
+                                 cfg.database.port);
+            }
+            cfg.database.database = (*db)["database"].value_or(string{"finkit"});
             if (auto p = db->get("user"))
                 cfg.database.user = p->value_or(string{});
             if (auto p = db->get("password"))

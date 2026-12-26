@@ -69,6 +69,9 @@ level = "info"
 default_timezone = "America/New_York"
 ```
 
+`load_config` returns the logging level but does not apply it; pass it to `set_log_level` from
+`finkit.core`.
+
 ## Input Data Schema
 
 Market data tables are populated by the Python repo's data pipeline. For the complete schema with field descriptions, see [INPUT_REQUIREMENTS.md](../INPUT_REQUIREMENTS.md).
