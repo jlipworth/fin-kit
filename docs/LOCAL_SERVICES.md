@@ -48,6 +48,10 @@ Expected response:
 PONG
 ```
 
+Redis has no password, so it accepts connections from this machine only. To reach it from
+another one, such as a Windows PC running the LSEG adapter, set `REDIS_BIND_ADDRESS`; see
+"Network access" in [SETUP.md](SETUP.md).
+
 If you are on WSL2, run the commands from the WSL shell after enabling Docker
 Desktop integration. If you prefer, you can also invoke Docker Desktop's Windows
 CLI directly from WSL via `docker.exe`, but the preferred path is native WSL

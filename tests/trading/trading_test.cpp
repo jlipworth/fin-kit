@@ -1347,7 +1347,7 @@ TEST(TradingTest, OversizedStopIsCutBeforeTheExitsNextToIt) {
         eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 130.0, 80.0));
     const OrderId target =
         eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 20.0, 120.0));
-    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Buy, 50.0));
+    (void)eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Buy, 50.0, 94.0));
     eng.on_bar(make_bar("SPY", 2024, 1, 3, 94, 94, 94, 94));
     EXPECT_DOUBLE_EQ(eng.position("SPY"), 90.0);
     EXPECT_DOUBLE_EQ(eng.get_order(large)->quantity, 90.0);
@@ -1374,6 +1374,53 @@ TEST(TradingTest, StopAndMarketExitOnOneBar) {
             EXPECT_TRUE(eng.get_open_orders().empty()) << stop << "/" << exit << stop_first;
         }
     }
+}
+
+// Prices come in order within a bar: a market order trades at the open, before a resting
+// stop can trigger, and an on-close order trades after it.
+TEST(TradingTest, OrdersTradeInTheOrderOfTheBarsPrices) {
+    const auto run = [](const std::vector<Order>& orders) {
+        BacktestExecutionEngine eng{BacktestExecutionConfig{.default_slippage_bps = 0.0}};
+        eng.set_fill_model(std::make_unique<NextBarOpenFillModel>());
+        (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Buy, 100.0));
+        eng.on_bar(make_bar("SPY", 2024, 1, 2, 100, 100, 100, 100));
+        (void)eng.get_pending_fills();
+        for (const auto& order : orders) {
+            (void)eng.submit_order(order);
+        }
+        eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 90, 92));
+        std::vector<std::pair<double, double>> fills;
+        for (const auto& fill : eng.get_pending_fills()) {
+            fills.emplace_back(fill.quantity, fill.price);
+        }
+        return fills;
+    };
+    using Fills = std::vector<std::pair<double, double>>;
+    const auto stop = gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 95.0);
+    const auto market = [](double qty) {
+        return gtc_order(OrderType::Market, OrderSide::Sell, qty);
+    };
+    EXPECT_EQ(run({stop, market(100)}), (Fills{{100, 100}}));
+    EXPECT_EQ(run({stop, market(50)}), (Fills{{50, 100}, {50, 95}}));
+    EXPECT_EQ(run({stop, market(200)}), (Fills{{200, 100}})); // stop and reverse at the open
+    EXPECT_EQ(run({gtc_order(OrderType::MOC, OrderSide::Sell, 100.0), stop}), (Fills{{100, 95}}));
+    EXPECT_EQ(run({market(30), market(20)}), (Fills{{30, 100}, {20, 100}})); // then FIFO
+}
+
+// Cutting an oversized stop does not stand in for cutting an exit that no longer fits.
+TEST(TradingTest, OversizedStopDoesNotShieldATargetThatNoLongerFits) {
+    auto eng = engine_holding_100();
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 95.0));
+    const OrderId large =
+        eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 200.0, 88.0));
+    const OrderId target =
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 100.0, 120.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 94, 94, 94, 94));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 50.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(target)->quantity, 50.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(large)->quantity, 150.0); // cut by what the stop closed
+    eng.on_bar(make_bar("SPY", 2024, 1, 4, 121, 121, 121, 121));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
 }
 
 // A target resting next to both is judged once the bar is over.
@@ -1405,7 +1452,7 @@ TEST(TradingTest, StopThatFindsNoPositionNeitherFillsNorArms) {
     auto eng = engine_holding_100();
     (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Sell, 100.0));
     const OrderId stop = eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 90.0));
-    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Buy, 100.0));
+    (void)eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Buy, 100.0, 100.0));
     eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 85, 100)); // touched while flat
     EXPECT_DOUBLE_EQ(eng.position("SPY"), 100.0);
     eng.on_bar(make_bar("SPY", 2024, 1, 4, 100, 100, 100, 100));

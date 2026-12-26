@@ -17,28 +17,25 @@ public:
     [[nodiscard]] virtual auto parameters() const -> map<string, string> { return {}; }
 
     // Lifecycle
-    virtual void on_init(StrategyContext& ctx) {}
     virtual void on_start(StrategyContext& ctx) {}
     virtual void on_finish(StrategyContext& ctx) {}
 
     // Market data - on_bar is required
     virtual void on_bar(const BarEvent& bar, StrategyContext& ctx) = 0;
-    virtual void on_tick(const TickEvent& tick, StrategyContext& ctx) {}
 
     // Order events
     virtual void on_fill(const Fill& fill, StrategyContext& ctx) {}
-    virtual void on_order_rejected(const Order& order, const string& reason, StrategyContext& ctx) {}
-    virtual void on_order_cancelled(const Order& order, const string& reason, StrategyContext& ctx) {}
 
     // Risk events
-    virtual void on_risk_breach(const RiskBreachEvent& event, StrategyContext& ctx) {}
     virtual void on_risk_action(const RiskActionEvent& event, StrategyContext& ctx) {}
 
     // Time events
     virtual void on_trading_day_start(const ql::Date& date, StrategyContext& ctx) {}
-    virtual void on_trading_day_end(const ql::Date& date, StrategyContext& ctx) {}
 };
 ```
+
+`IStrategy` also declares `on_init`, `on_tick`, `on_order_rejected`, `on_order_cancelled`,
+`on_risk_breach` and `on_trading_day_end`, but the engine does not call them yet.
 
 ## Minimal Strategy
 
@@ -304,9 +301,13 @@ void on_risk_action(const RiskActionEvent& event, StrategyContext& ctx) override
         prices_.clear();
     }
 }
+```
 
-void on_order_rejected(const Order& order, const string& reason, StrategyContext& ctx) override {
-    spdlog::warn("Order rejected: {} - {}", order.symbol, reason);
+A rejected order returns `OrderId{0}` from `submit_order`:
+
+```cpp
+if (ctx.submit_order(order) == OrderId{0}) {
+    spdlog::warn("Order rejected: {}", order.symbol);
     // Handle rejection (e.g., adjust position sizing)
 }
 ```
@@ -322,11 +323,6 @@ void on_trading_day_start(const ql::Date& date, StrategyContext& ctx) override {
         rebalance_portfolio(ctx);
     }
 }
-
-void on_trading_day_end(const ql::Date& date, StrategyContext& ctx) override {
-    // End-of-day processing
-    log_daily_pnl(ctx);
-}
 ```
 
 ## Tips
@@ -334,5 +330,5 @@ void on_trading_day_end(const ql::Date& date, StrategyContext& ctx) override {
 1. **Filter by symbol**: Always check `bar.symbol` if your strategy targets specific symbols
 2. **Check data sufficiency**: Ensure you have enough historical bars before calculating indicators
 3. **Use strategy_id**: Pass your `id()` when creating orders for tracking
-4. **Handle rejections**: Implement `on_order_rejected` to handle risk rejections gracefully
+4. **Handle rejections**: Check `submit_order` for `OrderId{0}` to handle risk rejections gracefully
 5. **Clean state on finish**: Use `on_finish` to log results or cleanup resources

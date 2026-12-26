@@ -250,7 +250,8 @@ struct BacktestExecutionConfig {
 // Backtest Execution Engine
 // ============================================================================
 
-/// Matches working orders against bars, first in first out within a symbol.
+/// Matches working orders against bars, within a symbol in the order of the bar's prices:
+/// market orders, then all others, then on-close orders, each first in first out.
 ///
 /// Protective stops. A resting Stop or StopLimit order on the opposite side of the
 /// open position and no larger than it is a protective stop (Order::reduce_only),
@@ -456,7 +457,16 @@ public:
             return side == OrderSide::Buy ? stopped_buys : stopped_sells;
         };
 
-        for (const auto& id : bucket) {
+        // Market orders trade at the bar's first price and on-close orders at its last
+        queue_.assign(bucket.begin(), bucket.end());
+        const auto phase = [this](OrderId id) {
+            return execution_phase(orders_[id.id - 1].type);
+        };
+        if (!std::ranges::is_sorted(queue_, {}, phase)) {
+            std::ranges::stable_sort(queue_, {}, phase);
+        }
+
+        for (const auto& id : queue_) {
             Order& order = orders_[id.id - 1];
             const double room = closable(order.side, held);
 
@@ -580,6 +590,18 @@ private:
         return order.status == OrderStatus::Working || order.status == OrderStatus::PartialFill;
     }
 
+    [[nodiscard]] static auto execution_phase(OrderType type) -> int {
+        switch (type) {
+        case OrderType::Market:
+            return 0;
+        case OrderType::MOC:
+        case OrderType::LOC:
+            return 2;
+        default:
+            return 1;
+        }
+    }
+
     /// How much of `position` an order on `side` can close.
     [[nodiscard]] static auto closable(OrderSide side, double position) -> double {
         return std::max(side == OrderSide::Sell ? position : -position, 0.0);
@@ -622,45 +644,43 @@ private:
 
     /// Settle the working orders on `side` once a bar's fills are in and have left
     /// `position`. Protective stops without a position end. If any filled, for a
-    /// quantity `stopped`, the other orders give up as much of it as they exceed the
-    /// position by: first stops larger than the position, down to its size at most,
-    /// which makes them protective; then the other exits, newest first.
+    /// quantity `stopped`, the other orders give up what they exceed the position by, but
+    /// no more than `stopped`:
+    /// - a stop larger than the position is cut on its own account. It becomes protective,
+    ///   and shares the position, once it fits;
+    /// - other exits claim the position together, so they are cut together, newest first.
     void settle_exits(const vector<OrderId>& bucket, OrderSide side, double position,
                       double stopped) {
         const double room = closable(side, position);
-        double excess = -room;
+        double excess = -room; // of the exits that are not stops
         for (const auto& id : bucket) {
             Order& order = orders_[id.id - 1];
             if (!is_live(order) || order.side != side) {
                 continue;
             }
-            if (!order.reduce_only) {
-                excess += order.quantity - order.filled_quantity;
-            } else if (room <= 0.0) {
-                order.status = OrderStatus::Cancelled;
-                order.rejection_reason = "Protected position closed";
+            const double unfilled = order.quantity - order.filled_quantity;
+            if (order.reduce_only) {
+                if (room <= 0.0) {
+                    order.status = OrderStatus::Cancelled;
+                    order.rejection_reason = "Protected position closed";
+                }
+            } else if (!is_stop_type(order.type)) {
+                excess += unfilled;
+            } else if (const double cut = std::min(stopped, unfilled - room); cut > 1e-10) {
+                give_up(order, cut);
+                order.reduce_only = is_live(order) && fits_opposite(order, position);
             }
         }
-        for (const bool stops : {true, false}) {
-            for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
-                Order& order = orders_[it->id - 1];
-                if (std::min(stopped, excess) <= 1e-10) {
-                    return;
-                }
-                if (!is_live(order) || order.side != side || order.reduce_only ||
-                    is_stop_type(order.type) != stops) {
-                    continue;
-                }
-                const double unfilled = order.quantity - order.filled_quantity;
-                const double cut = std::min({stopped, excess, stops ? unfilled - room : unfilled});
-                give_up(order, cut);
-                stopped -= cut;
-                excess -= cut;
-                if (stops && fits_opposite(order, position)) {
-                    order.reduce_only = true;
-                    excess -= unfilled - cut; // shares the position instead of claiming it
-                }
+
+        double to_cut = std::min(stopped, excess);
+        for (auto it = bucket.rbegin(); it != bucket.rend() && to_cut > 1e-10; ++it) {
+            Order& order = orders_[it->id - 1];
+            if (!is_live(order) || order.side != side || is_stop_type(order.type)) {
+                continue;
             }
+            const double cut = std::min(to_cut, order.quantity - order.filled_quantity);
+            give_up(order, cut);
+            to_cut -= cut;
         }
     }
 
@@ -721,6 +741,7 @@ private:
     vector<Order> orders_;
     vector<vector<Fill>> fills_by_order_;
     unordered_map<string, vector<OrderId>> working_by_symbol_; // FIFO within each symbol
+    vector<OrderId> queue_; // Scratch for on_bar: one symbol's orders in execution order
     vector<Fill> pending_fills_;
     unordered_map<string, double> positions_; // Net filled quantity by symbol
     ChangedSymbols changed_;

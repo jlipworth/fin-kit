@@ -312,21 +312,18 @@ class IStrategy {
     virtual auto id() const -> string = 0;
     virtual auto parameters() const -> map<string, string> { return {}; }
 
-    virtual void on_init(StrategyContext& ctx) {}
     virtual void on_start(StrategyContext& ctx) {}
     virtual void on_finish(StrategyContext& ctx) {}
 
     virtual void on_bar(const BarEvent& bar, StrategyContext& ctx) = 0;
-    virtual void on_tick(const TickEvent& tick, StrategyContext& ctx) {}
 
     virtual void on_fill(const Fill& fill, StrategyContext& ctx) {}
-    virtual void on_order_rejected(const Order& order, const string& reason, StrategyContext& ctx) {}
-    virtual void on_order_cancelled(const Order& order, const string& reason, StrategyContext& ctx) {}
 
-    virtual void on_risk_breach(const RiskBreachEvent& event, StrategyContext& ctx) {}
     virtual void on_risk_action(const RiskActionEvent& event, StrategyContext& ctx) {}
 
     virtual void on_trading_day_start(const ql::Date& date, StrategyContext& ctx) {}
-    virtual void on_trading_day_end(const ql::Date& date, StrategyContext& ctx) {}
 };
 ```
+
+`IStrategy` also declares `on_init`, `on_tick`, `on_order_rejected`, `on_order_cancelled`,
+`on_risk_breach` and `on_trading_day_end`, but the engine does not call them yet.
