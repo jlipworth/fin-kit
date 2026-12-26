@@ -3,6 +3,7 @@
 #include <chrono>
 #include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <memory>
 #include <ql/quantlib.hpp>
@@ -654,15 +655,47 @@ TEST(RealismTest, TradingDayStartSeesDelistingsAndExpiredOrders) {
     engine.add_strategy(std::move(owned));
     auto result = engine.run();
 
-    ASSERT_EQ(strategy->seen.size(), 3u);
-    EXPECT_EQ(strategy->seen[0].day, 6);
-    EXPECT_EQ(strategy->seen[0].open_orders, 2u);
-    EXPECT_EQ(strategy->seen[1].day, 8);
-    EXPECT_DOUBLE_EQ(strategy->seen[1].held, 0.0); // was still 100 here
-    EXPECT_EQ(strategy->seen[1].open_orders, 0u);  // BBB's Day order ended on 6 Jan
-    EXPECT_EQ(strategy->seen[2].day, 10);          // once, with the first tradeable bar
+    ASSERT_EQ(strategy->seen.size(), 4u);
+    EXPECT_EQ(strategy->seen[0].day, 5); // the first day starts like any other
+    EXPECT_EQ(strategy->seen[0].open_orders, 0u);
+    EXPECT_EQ(strategy->seen[1].day, 6);
+    EXPECT_EQ(strategy->seen[1].open_orders, 2u);
+    EXPECT_EQ(strategy->seen[2].day, 8);
+    EXPECT_DOUBLE_EQ(strategy->seen[2].held, 0.0); // was still 100 here
+    EXPECT_EQ(strategy->seen[2].open_orders, 0u);  // BBB's Day order ended on 6 Jan
+    EXPECT_EQ(strategy->seen[3].day, 10);          // once, with the first tradeable bar
     EXPECT_EQ(result.inactive_symbol_bars_dropped, 2);
     EXPECT_EQ(result.delisting_events.size(), 1u);
+}
+
+// ============================================================================
+// A NaN close leaves the last price in place for borrow and delisting (#47 H3)
+// ============================================================================
+
+TEST(RealismTest, NanCloseBeforeBorrowAccrualAndDelisting) {
+    auto config = base_config();
+    config.borrow["AAA"] = BorrowConfig{.borrow_rate_bps = 360.0};
+    config.half_spread_bps = 50.0;
+    config.listing_windows["AAA"].delisted_at = make_timestamp(2024, 1, 9);
+    std::map<int, ScriptedStrategy::Action> actions;
+    actions[0] = [](const BarEvent&, StrategyContext& ctx) {
+        ctx.submit_order(make_market_order("AAA", OrderSide::Sell, 100.0));
+    };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    feed->add_bar(make_bar("AAA", 2024, 1, 5, 50, 50, 50, 50));
+    feed->add_bar(make_bar("AAA", 2024, 1, 6, 50, 50, 50, 50)); // short 100 @ 49.75
+    feed->add_bar(make_bar("AAA", 2024, 1, 7, nan, nan, nan, nan));
+    feed->add_bar(make_bar("BBB", 2024, 1, 9, 10, 10, 10, 10));
+    BacktestEngine engine(config);
+    engine.set_data_feed(std::move(feed));
+    engine.add_strategy(std::make_unique<ScriptedStrategy>(std::move(actions)));
+    const auto r = engine.run();
+    // 3 days of 5000 at 3.6% / 360 = 0.50 a day, then bought in at the last close.
+    EXPECT_DOUBLE_EQ(r.borrow_cost_paid, 1.5);
+    ASSERT_EQ(r.delisting_events.size(), 1u);
+    EXPECT_DOUBLE_EQ(r.delisting_events[0].liquidation_price, 50.0);
+    EXPECT_DOUBLE_EQ(r.final_nav, 100000.0 - 25.0 - 1.5);
 }
 
 } // namespace

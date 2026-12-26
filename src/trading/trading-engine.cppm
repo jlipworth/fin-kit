@@ -14,6 +14,7 @@ module;
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 export module finkit.trading:engine;
@@ -52,16 +53,12 @@ public:
     return side == OrderSide::Buy ? price + adjustment : price - adjustment;
 }
 
-/// Whether the order type waits for a stop trigger before it can trade.
-[[nodiscard]] auto is_stop_type(OrderType type) -> bool {
-    return type == OrderType::Stop || type == OrderType::StopLimit;
-}
-
 /// Whether a stop-family order's trigger has been touched, by this bar or an
 /// earlier one (Order::stop_triggered).
 /// Buy stops arm when the market trades up to the stop (bar.high >= stop);
-/// sell stops arm when it trades down to it (bar.low <= stop). Orders without
-/// a stop price degrade to their base (market/limit) behavior.
+/// sell stops arm when it trades down to it (bar.low <= stop); a NaN high or low
+/// arms nothing. The engine rejects stop orders without a stop price; a model
+/// called directly with one treats it as its base (market/limit) type.
 [[nodiscard]] auto stop_triggered(const Order& order, const BarEvent& bar) -> bool {
     if (!is_stop_type(order.type)) {
         return true; // not a stop-family order
@@ -76,20 +73,14 @@ public:
                                         : bar.low <= *order.stop_price;
 }
 
-/// Whether the order type carries a binding limit price (Limit, StopLimit
-/// after its trigger, and Limit-On-Close).
-[[nodiscard]] auto has_limit_semantics(OrderType type) -> bool {
-    return type == OrderType::Limit || type == OrderType::StopLimit || type == OrderType::LOC;
-}
-
 /// Fill at bar close price. The close is the only price this model trades at, so
 /// a limit order fills only if the close, after slippage and spread, is within it.
+/// A bar without a finite close fills nothing.
 class CloseFillModel : public IFillModel {
 public:
     [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar, double slippage_bps,
                                      double half_spread_bps = 0.0) -> optional<Fill> override {
-        // Skip if symbol doesn't match
-        if (order.symbol != bar.symbol) {
+        if (order.symbol != bar.symbol || !std::isfinite(bar.close)) {
             return std::nullopt;
         }
 
@@ -134,12 +125,14 @@ public:
 ///
 /// Bar prices are mids: a limit is reached once the price plus (buy) or minus
 /// (sell) the half-spread is within it. Slippage affects the fill price but never
-/// pushes a limit order that was reached through its limit.
+/// pushes a limit order that was reached through its limit. All four prices are
+/// evidence of what was attainable, so a bar missing any of them fills nothing.
 class NextBarOpenFillModel : public IFillModel {
 public:
     [[nodiscard]] auto simulate_fill(const Order& order, const BarEvent& bar, double slippage_bps,
                                      double half_spread_bps = 0.0) -> optional<Fill> override {
-        if (order.symbol != bar.symbol) {
+        if (order.symbol != bar.symbol || !(std::isfinite(bar.open) && std::isfinite(bar.high) &&
+                                            std::isfinite(bar.low) && std::isfinite(bar.close))) {
             return std::nullopt;
         }
 
@@ -257,6 +250,24 @@ struct BacktestExecutionConfig {
 // Backtest Execution Engine
 // ============================================================================
 
+/// Matches working orders against bars, first in first out within a symbol.
+///
+/// Protective stops. A resting Stop or StopLimit order on the opposite side of the
+/// open position and no larger than it is a protective stop (Order::reduce_only),
+/// from submission or from the fill that opened the position:
+///  - It closes at most the position that is open when it trades. If there is none, it
+///    neither fills nor arms.
+///  - It shares the position with the other exits (all other working orders on its
+///    side). What it closed is taken off them, but only where they no longer fit: from
+///    an exit that comes up for execution later on the same bar at once, from the rest
+///    after the bar, when they claim the remaining position oldest first. (A stop that
+///    was too large to be protective is cut to the position at most.)
+///  - It lasts as long as the position: after a bar that leaves none on its side it is
+///    cancelled. A position that touches zero within a bar keeps its stops.
+/// So neither an exit placed next to its stop nor a stop and take-profit pair can
+/// ever open the opposite position. A stop larger than the position (stop and
+/// reverse) is an ordinary order, as is any order that is not a stop. Positions are
+/// per symbol: orders of different strategies are not told apart.
 class BacktestExecutionEngine : public IExecutionEngine {
 public:
     explicit BacktestExecutionEngine(BacktestExecutionConfig config = {})
@@ -273,19 +284,19 @@ public:
         // stale filled_quantity would otherwise shrink or zero the next fill.
         new_order.filled_quantity = 0.0;
         new_order.avg_fill_price = 0.0;
-        new_order.rejection_reason = std::nullopt;
         new_order.day_order_date = std::nullopt;
         new_order.stop_triggered = false;
+        new_order.reduce_only = is_protective(new_order);
 
-        // Validate quantity: a non-positive (or NaN) quantity would produce a
-        // zero-share "fill" with avg_fill_price = 0/0 downstream, an infinite
-        // one an infinite position.
-        if (!is_valid_quantity(new_order.quantity)) {
+        // E.g. a non-positive or NaN quantity would produce a zero-share "fill"
+        // with avg_fill_price = 0/0, and a NaN limit would constrain nothing.
+        new_order.rejection_reason = order_error(new_order);
+        if (new_order.rejection_reason) {
             new_order.status = OrderStatus::Rejected;
-            new_order.rejection_reason = "order quantity must be positive and finite";
         } else {
             new_order.status = OrderStatus::Working;
             working_by_symbol_[new_order.symbol].push_back(new_order.id);
+            changed_.add(new_order.symbol);
         }
 
         const OrderId id = new_order.id;
@@ -314,24 +325,26 @@ public:
             return false;
         }
 
+        Order modified = *order;
         if (new_qty) {
-            if (!is_valid_quantity(*new_qty)) {
-                return false; // same validation as submit_order
-            }
-            if (*new_qty < order->filled_quantity - 1e-10) {
-                return false; // cannot shrink below what has already executed
-            }
-            order->quantity = *new_qty;
+            modified.quantity = *new_qty;
         }
         if (new_price) {
             // Route the price to the field the order type actually consults:
             // a plain Stop has no limit price, so new_price moves its trigger.
-            if (order->type == OrderType::Stop) {
-                order->stop_price = *new_price;
-            } else {
-                order->limit_price = *new_price;
-            }
+            (order->type == OrderType::Stop ? modified.stop_price : modified.limit_price) =
+                *new_price;
         }
+        // All or nothing: same validation as submit_order, and the quantity cannot
+        // shrink below what has already executed.
+        if (order_error(modified) || modified.quantity < order->filled_quantity - 1e-10) {
+            return false;
+        }
+        *order = std::move(modified);
+        if (new_qty) {
+            order->reduce_only = is_protective(*order); // e.g. enlarged to a stop and reverse
+        }
+        changed_.add(order->symbol);
 
         // Shrinking to exactly the executed quantity completes the order; left
         // working it would have nothing to fill and never leave the book.
@@ -388,6 +401,23 @@ public:
         }
     }
 
+    /// Net quantity filled so far in a symbol.
+    [[nodiscard]] auto position(const string& symbol) const -> double {
+        auto it = positions_.find(symbol);
+        return it != positions_.end() ? it->second : 0.0;
+    }
+
+    /// Whether the order would be a protective stop if it were working now.
+    [[nodiscard]] auto is_protective(const Order& order) const -> bool {
+        return is_stop_type(order.type) && fits_opposite(order, position(order.symbol));
+    }
+
+    /// Visit each symbol whose working orders changed since the last call, whether
+    /// by submission, modification, fill, cancellation or expiry.
+    template <typename Visitor> void drain_changed_symbols(Visitor&& visit) {
+        changed_.drain(std::forward<Visitor>(visit));
+    }
+
     /// Drop all orders, fills and ids; configuration and fill model are kept.
     void reset() {
         next_order_id_ = 1;
@@ -398,6 +428,8 @@ public:
         working_by_symbol_.clear();
         fills_by_order_.clear();
         pending_fills_.clear();
+        positions_.clear();
+        changed_ = {};
     }
 
     [[nodiscard]] auto is_connected() -> bool override {
@@ -415,10 +447,18 @@ public:
         }
         auto& bucket = bucket_it->second;
         const int bar_date = utc_day_number(bar.timestamp);
-        bool any_closed = false;
+        bool any_changed = false;
+        double held = position(bar.symbol);
+        // What protective stops closed on this bar and no other exit has given up yet.
+        double stopped_buys = 0.0;
+        double stopped_sells = 0.0;
+        auto stopped = [&](OrderSide side) -> double& {
+            return side == OrderSide::Buy ? stopped_buys : stopped_sells;
+        };
 
         for (const auto& id : bucket) {
             Order& order = orders_[id.id - 1];
+            const double room = closable(order.side, held);
 
             // Day orders live for the bars of ONE calendar date — the first
             // date on which they are eligible to trade (for daily-bar feeds,
@@ -428,13 +468,38 @@ public:
                 order.day_order_date = bar_date;
             }
 
-            auto fill_opt = fill_model_->simulate_fill(order, bar, config_.default_slippage_bps,
-                                                       std::max(config_.half_spread_bps, 0.0));
+            optional<Fill> fill_opt;
+            if (!order.reduce_only || room > 0.0) {
+                fill_opt = fill_model_->simulate_fill(order, bar, config_.default_slippage_bps,
+                                                      std::max(config_.half_spread_bps, 0.0));
+                // Latch only after the model has run: it prices a trigger on this bar
+                // differently from one on an earlier bar.
+                if (is_stop_type(order.type) && stop_triggered(order, bar)) {
+                    order.stop_triggered = true;
+                }
+            }
 
-            // Latch only after the model has run: it prices a trigger on this bar
-            // differently from one on an earlier bar.
-            if (is_stop_type(order.type) && stop_triggered(order, bar)) {
-                order.stop_triggered = true;
+            // Whatever the model, a price that is not a number is not an execution.
+            if (fill_opt &&
+                !(std::isfinite(fill_opt->price) && std::isfinite(fill_opt->quantity))) {
+                fill_opt = std::nullopt;
+            }
+
+            if (fill_opt && order.reduce_only) {
+                // Closing everything there is completes a protective stop.
+                if (fill_opt->quantity >= room) {
+                    fill_opt->quantity = room;
+                    order.quantity = order.filled_quantity + room;
+                }
+            } else if (fill_opt) {
+                // An exit does not close again what a stop just closed.
+                double& closed = stopped(order.side);
+                if (const double cut = std::min(closed, fill_opt->quantity - room); cut > 1e-10) {
+                    closed -= cut;
+                    fill_opt->quantity -= cut;
+                    give_up(order, cut);
+                    any_changed = true;
+                }
             }
 
             // Fill-or-Kill is all-or-none: discard a fill that would not
@@ -457,7 +522,6 @@ public:
 
                 if (order.filled_quantity >= order.quantity - 1e-10) {
                     order.status = OrderStatus::Filled;
-                    any_closed = true;
                 } else {
                     order.status = OrderStatus::PartialFill;
                     fill.is_partial = true;
@@ -467,6 +531,13 @@ public:
 
                 fills_by_order_[id.id - 1].push_back(fill);
                 pending_fills_.push_back(fill);
+
+                any_changed = true;
+                held = apply_to_position(fill);
+                if (order.reduce_only) {
+                    stopped(order.side) += fill.quantity;
+                }
+                adopt_protective_stops(bucket, held);
             }
 
             // Immediate-or-Cancel / Fill-or-Kill: whatever is left after the
@@ -474,13 +545,17 @@ public:
             if ((order.tif == TimeInForce::IOC || order.tif == TimeInForce::FOK) &&
                 order.status != OrderStatus::Filled) {
                 order.status = OrderStatus::Cancelled;
-                any_closed = true;
+                any_changed = true;
             }
         }
 
-        // Single stable pass: survivors keep their FIFO priority.
-        if (any_closed) {
+        if (any_changed) {
+            adopt_protective_stops(bucket, held);
+            settle_exits(bucket, OrderSide::Buy, held, stopped_buys);
+            settle_exits(bucket, OrderSide::Sell, held, stopped_sells);
+            // Single stable pass: survivors keep their FIFO priority.
             std::erase_if(bucket, [this](OrderId id) { return !is_live(orders_[id.id - 1]); });
+            changed_.add(bar.symbol);
         }
     }
 
@@ -505,8 +580,88 @@ private:
         return order.status == OrderStatus::Working || order.status == OrderStatus::PartialFill;
     }
 
-    [[nodiscard]] static auto is_valid_quantity(double quantity) -> bool {
-        return std::isfinite(quantity) && quantity > 0.0;
+    /// How much of `position` an order on `side` can close.
+    [[nodiscard]] static auto closable(OrderSide side, double position) -> double {
+        return std::max(side == OrderSide::Sell ? position : -position, 0.0);
+    }
+
+    /// Whether the order's unfilled part lies within an opposite `position`.
+    [[nodiscard]] static auto fits_opposite(const Order& order, double position) -> bool {
+        const double room = closable(order.side, position);
+        return room > 1e-10 && order.quantity - order.filled_quantity <= room + 1e-10;
+    }
+
+    /// Returns the new position.
+    auto apply_to_position(const Fill& fill) -> double {
+        double& position = positions_[fill.symbol];
+        position += fill.side == OrderSide::Buy ? fill.quantity : -fill.quantity;
+        if (std::abs(position) < 1e-10) {
+            position = 0.0;
+        }
+        return position;
+    }
+
+    /// Make every working stop that fits an opposite `position` a protective one.
+    void adopt_protective_stops(const vector<OrderId>& bucket, double position) {
+        for (const auto& id : bucket) {
+            Order& order = orders_[id.id - 1];
+            if (is_live(order) && !order.reduce_only && is_stop_type(order.type)) {
+                order.reduce_only = fits_opposite(order, position);
+            }
+        }
+    }
+
+    /// Reduce an exit by quantity that a protective stop has closed in its place.
+    static void give_up(Order& order, double quantity) {
+        order.quantity -= quantity;
+        if (order.quantity <= order.filled_quantity + 1e-10) {
+            order.status = OrderStatus::Cancelled;
+            order.rejection_reason = "Position closed by protective stop";
+        }
+    }
+
+    /// Settle the working orders on `side` once a bar's fills are in and have left
+    /// `position`. Protective stops without a position end. If any filled, for a
+    /// quantity `stopped`, the other orders give up as much of it as they exceed the
+    /// position by: first stops larger than the position, down to its size at most,
+    /// which makes them protective; then the other exits, newest first.
+    void settle_exits(const vector<OrderId>& bucket, OrderSide side, double position,
+                      double stopped) {
+        const double room = closable(side, position);
+        double excess = -room;
+        for (const auto& id : bucket) {
+            Order& order = orders_[id.id - 1];
+            if (!is_live(order) || order.side != side) {
+                continue;
+            }
+            if (!order.reduce_only) {
+                excess += order.quantity - order.filled_quantity;
+            } else if (room <= 0.0) {
+                order.status = OrderStatus::Cancelled;
+                order.rejection_reason = "Protected position closed";
+            }
+        }
+        for (const bool stops : {true, false}) {
+            for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
+                Order& order = orders_[it->id - 1];
+                if (std::min(stopped, excess) <= 1e-10) {
+                    return;
+                }
+                if (!is_live(order) || order.side != side || order.reduce_only ||
+                    is_stop_type(order.type) != stops) {
+                    continue;
+                }
+                const double unfilled = order.quantity - order.filled_quantity;
+                const double cut = std::min({stopped, excess, stops ? unfilled - room : unfilled});
+                give_up(order, cut);
+                stopped -= cut;
+                excess -= cut;
+                if (stops && fits_opposite(order, position)) {
+                    order.reduce_only = true;
+                    excess -= unfilled - cut; // shares the position instead of claiming it
+                }
+            }
+        }
     }
 
     void expire_day_orders(int today) {
@@ -519,6 +674,7 @@ private:
                 }
                 order.status = OrderStatus::Cancelled;
                 order.rejection_reason = "Day order expired";
+                changed_.add(symbol);
                 return true;
             });
         }
@@ -541,6 +697,7 @@ private:
         if (auto it = working_by_symbol_.find(order.symbol); it != working_by_symbol_.end()) {
             std::erase(it->second, order.id);
         }
+        changed_.add(order.symbol);
     }
 
     /// Configured commission components are additive (e.g. a per-share fee plus
@@ -565,6 +722,8 @@ private:
     vector<vector<Fill>> fills_by_order_;
     unordered_map<string, vector<OrderId>> working_by_symbol_; // FIFO within each symbol
     vector<Fill> pending_fills_;
+    unordered_map<string, double> positions_; // Net filled quantity by symbol
+    ChangedSymbols changed_;
 };
 
 } // namespace finkit::trading

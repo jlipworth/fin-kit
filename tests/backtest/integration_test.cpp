@@ -4,6 +4,7 @@
 #include <cmath>
 #include <functional>
 #include <gtest/gtest.h>
+#include <limits>
 #include <map>
 #include <memory>
 #include <ql/quantlib.hpp>
@@ -1033,6 +1034,745 @@ TEST(IntegrationTest, WorkingOrdersInUnseenSymbolsAreValuedAtTheirLimit) {
                               {make_limit_order("NEW1", OrderSide::Buy, 60.0, 100.0),
                                make_limit_order("NEW2", OrderSide::Buy, 60.0, 100.0)}),
               (std::vector<bool>{true, false}));
+}
+
+// ============================================================================
+// Working orders are a range of outcomes, not one (#47 H1)
+// ============================================================================
+
+auto market(const char* symbol, OrderSide side, double qty) -> Order {
+    return make_market_order(symbol, side, qty);
+}
+
+auto stop_gtc(const char* symbol, OrderSide side, double qty, double stop) -> Order {
+    Order order = order_gtc(make_market_order(symbol, side, qty));
+    order.type = OrderType::Stop;
+    order.stop_price = stop;
+    return order;
+}
+
+TEST(IntegrationTest, UnfilledBuyDoesNotOffsetNewShort) {
+    auto config = frictionless();
+    config.risk.limits.portfolio.max_net_exposure = 15000.0;
+    // The buy at 1.00 may never fill, so the short stands alone: -20000.
+    EXPECT_EQ(accepted_orders(config, 0.0,
+                              {order_gtc(make_limit_order("XYZ", OrderSide::Buy, 100.0, 1.0)),
+                               market("ABC", OrderSide::Sell, 200.0),
+                               market("ABC", OrderSide::Sell, 150.0)}),
+              (std::vector<bool>{true, false, true}));
+}
+
+TEST(IntegrationTest, LongLimitCountsBuysBehindALargerShort) {
+    auto config = frictionless(1e6);
+    config.risk.limits.portfolio.max_long_exposure = 10000.0;
+    config.risk.limits.portfolio.max_short_exposure = 60000.0;
+    // XYZ may end at -500 or at +50: the larger |position| hides the long one.
+    EXPECT_EQ(
+        accepted_orders(config, 0.0,
+                        {order_gtc(make_limit_order("XYZ", OrderSide::Sell, 500.0, 500.0)),
+                         market("XYZ", OrderSide::Buy, 50.0), market("ABC", OrderSide::Buy, 100.0),
+                         market("ABC", OrderSide::Buy, 50.0)}),
+        (std::vector<bool>{true, true, false, true}));
+}
+
+TEST(IntegrationTest, ReducingOrdersPassWhateverElseIsWorking) {
+    auto config = frictionless(1e6);
+    config.risk.limits.portfolio = {.max_gross_exposure = 20000.0,
+                                    .max_net_exposure = 20000.0,
+                                    .max_leverage = 0.02,
+                                    .max_long_exposure = 20000.0,
+                                    .max_short_exposure = 10000.0};
+    config.risk.limits.concentration.default_max_sector_pct = 0.02;
+    config.risk.limits.concentration.default_max_currency_pct = 0.02;
+    EXPECT_EQ(
+        accepted_orders(config, 100.0,
+                        {market("ABC", OrderSide::Buy, 100.0), // every limit is now full
+                         market("XYZ", OrderSide::Sell, 60.0), market("XYZ", OrderSide::Sell, 40.0),
+                         market("ABC", OrderSide::Buy, 1.0)}),
+        (std::vector<bool>{true, true, true, false}));
+}
+
+// ============================================================================
+// Protective stops (#47 M1): a resting stop that fits the opposite position can
+// only close it, and shares it with every other exit
+// ============================================================================
+
+/// Final XYZ quantity and trade count after holding +/-`held` XYZ from 3 Jan,
+/// submitting `orders` then, and trading `low`-`high` around a close of 100 on
+/// 4 and 5 Jan.
+struct StopOutcome {
+    std::vector<bool> accepted;
+    double quantity{0.0};
+    int trades{0};
+    size_t open_orders{0};
+};
+auto run_with_stop(BacktestConfig config, double held, std::vector<Order> orders, double high,
+                   double low) -> StopOutcome {
+    BacktestEngine engine(std::move(config));
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    feed->add_bar(make_bar("XYZ", 2024, 1, 2, 100, 100, 100, 100));
+    feed->add_bar(make_bar("XYZ", 2024, 1, 3, 100, 100, 100, 100));
+    feed->add_bar(make_bar("XYZ", 2024, 1, 4, 100, high, low, 100));
+    feed->add_bar(make_bar("XYZ", 2024, 1, 5, 100, high, low, 100));
+    engine.set_data_feed(std::move(feed));
+    StopOutcome out;
+    engine.add_strategy(std::make_unique<CalendarStrategy>(CalendarStrategy::Script{
+        {{2, "XYZ"},
+         [&](StrategyContext& ctx) {
+             ctx.submit_order(
+                 market("XYZ", held > 0.0 ? OrderSide::Buy : OrderSide::Sell, std::abs(held)));
+         }},
+        {{3, "XYZ"},
+         [&](StrategyContext& ctx) {
+             for (const auto& order : orders) {
+                 out.accepted.push_back(ctx.submit_order(order) != OrderId{0});
+             }
+         }},
+        {{5, "XYZ"}, [&](StrategyContext& ctx) {
+             out.open_orders = ctx.get_open_orders().size();
+         }}}));
+    out.trades = engine.run().total_trades;
+    out.quantity = engine.get_portfolio().position("XYZ")->quantity;
+    return out;
+}
+
+TEST(IntegrationTest, ProtectiveStopDoesNotBlockTheExit) {
+    for (const double side : {1.0, -1.0}) {
+        const auto close = side > 0.0 ? OrderSide::Sell : OrderSide::Buy;
+        auto config = frictionless();
+        // Exactly the held 900: no room for any position on the other side.
+        (side > 0.0 ? config.risk.limits.portfolio.max_short_exposure
+                    : config.risk.limits.portfolio.max_long_exposure) = 1.0;
+        config.borrow["XYZ"].hard_to_borrow = side > 0.0;
+        const std::vector<Order> orders = {stop_gtc("XYZ", close, 900.0, 100.0 - side * 10.0),
+                                           market("XYZ", close, 900.0)};
+        // Quiet market: the exit closes the position and takes the stop with it.
+        auto out = run_with_stop(config, side * 900.0, orders, 101.0, 99.0);
+        EXPECT_EQ(out.accepted, (std::vector<bool>{true, true})) << side;
+        EXPECT_DOUBLE_EQ(out.quantity, 0.0) << side;
+        EXPECT_EQ(out.trades, 2) << side;
+        EXPECT_EQ(out.open_orders, 0u) << side;
+        // Both executable on the same bar: together they still only close.
+        out = run_with_stop(config, side * 900.0, orders, 115.0, 85.0);
+        EXPECT_DOUBLE_EQ(out.quantity, 0.0) << side;
+        EXPECT_EQ(out.trades, 2) << side;
+        EXPECT_EQ(out.open_orders, 0u) << side;
+    }
+}
+
+TEST(IntegrationTest, StopAndTakeProfitShareThePosition) {
+    const auto stop = stop_gtc("XYZ", OrderSide::Sell, 900.0, 90.0);
+    const auto target = order_gtc(make_limit_order("XYZ", OrderSide::Sell, 900.0, 120.0));
+    auto config = frictionless();
+    config.risk.limits.portfolio.max_short_exposure = 1.0;
+    for (const auto& orders :
+         {std::vector<Order>{stop, target}, std::vector<Order>{target, stop}}) {
+        // The stop trades; the target must not stay behind to open a short later.
+        const auto out = run_with_stop(config, 900.0, orders, 101.0, 85.0);
+        EXPECT_EQ(out.accepted, (std::vector<bool>{true, true}));
+        EXPECT_DOUBLE_EQ(out.quantity, 0.0);
+        EXPECT_EQ(out.trades, 2);
+        EXPECT_EQ(out.open_orders, 0u);
+    }
+}
+
+TEST(IntegrationTest, StopLargerThanThePositionIsHeldToTheShortLimit) {
+    auto config = frictionless();
+    config.risk.limits.portfolio.max_short_exposure = 5000.0;
+    // 100 shares beyond the position would be a 10000 short.
+    const auto out = run_with_stop(config, 100.0,
+                                   {stop_gtc("XYZ", OrderSide::Sell, 200.0, 90.0),
+                                    stop_gtc("XYZ", OrderSide::Sell, 150.0, 90.0)},
+                                   101.0, 85.0);
+    EXPECT_EQ(out.accepted, (std::vector<bool>{false, true}));
+    EXPECT_DOUBLE_EQ(out.quantity, -50.0); // stop-and-reverse still works
+}
+
+TEST(IntegrationTest, PartialExitLeavesTheStopCoveringTheRest) {
+    const auto out = run_with_stop(
+        frictionless(), 100.0,
+        {stop_gtc("XYZ", OrderSide::Sell, 100.0, 90.0), market("XYZ", OrderSide::Sell, 40.0)},
+        101.0, 85.0);
+    EXPECT_DOUBLE_EQ(out.quantity, 0.0); // was -40
+}
+
+// ============================================================================
+// Daily-loss breach (#47 M1, M2)
+// ============================================================================
+
+TEST(IntegrationTest, DailyLossBreachCancelsOnlyRiskIncreasingOrders) {
+    auto config = frictionless();
+    config.risk.limits.pnl.max_daily_loss_pct = 0.05;
+    BacktestEngine engine(config);
+    auto feed = january({{2, "XYZ", 100}, {3, "XYZ", 100}, {3, "ABC", 100}});
+    feed->add_bar(make_bar("XYZ", 2024, 1, 4, 90, 90, 90, 90));
+    feed->add_bar(make_bar("ABC", 2024, 1, 4, 100, 100, 100, 100));
+    feed->add_bar(make_bar("XYZ", 2024, 1, 4, 80, 80, 80, 80)); // later on the same day
+    engine.set_data_feed(std::move(feed));
+    OrderId exit{0};
+    std::vector<double> open_quantities;
+    engine.add_strategy(std::make_unique<CalendarStrategy>(CalendarStrategy::Script{
+        {{2, "XYZ"},
+         [](StrategyContext& ctx) {
+             // Submitted together with the entry it is to protect.
+             ctx.submit_order(market("XYZ", OrderSide::Buy, 900.0));
+             ctx.submit_order(stop_gtc("XYZ", OrderSide::Sell, 900.0, 50.0));
+         }},
+        {{3, "ABC"},
+         [](StrategyContext& ctx) {
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Buy, 500.0, 85.0)));
+             ctx.submit_order(order_gtc(make_limit_order("ABC", OrderSide::Sell, 10.0, 150.0)));
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Sell, 300.0, 150.0)));
+         }},
+        {{4, "ABC"}, [&](StrategyContext& ctx) {
+             for (const auto& open : ctx.get_open_orders()) {
+                 open_quantities.push_back(open.quantity);
+             }
+             exit = ctx.submit_order(market("XYZ", OrderSide::Sell, 600.0));
+         }}}));
+    engine.run();
+    EXPECT_EQ(open_quantities, (std::vector<double>{900.0, 300.0})); // stop and take-profit
+    EXPECT_NE(exit, OrderId{0});
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->quantity, 300.0);
+}
+
+// An exit too large for the position is cut down to it, not dropped: above all a stop
+// sized for an add-on that the breach has just called off.
+TEST(IntegrationTest, DailyLossBreachShrinksOversizedExitsToThePosition) {
+    auto config = frictionless();
+    config.risk.limits.pnl.max_daily_loss_pct = 0.005;
+    BacktestEngine engine(config);
+    auto feed = january({{2, "XYZ", 100}, {3, "XYZ", 100}, {4, "XYZ", 94}});
+    feed->add_bar(make_bar("XYZ", 2024, 1, 4, 85, 85, 85, 85));
+    feed->add_bar(make_bar("XYZ", 2024, 1, 5, 50, 50, 50, 50));
+    engine.set_data_feed(std::move(feed));
+    std::vector<std::pair<OrderType, double>> open_after;
+    engine.add_strategy(std::make_unique<CalendarStrategy>(CalendarStrategy::Script{
+        {{2, "XYZ"},
+         [](StrategyContext& ctx) {
+             ctx.submit_order(market("XYZ", OrderSide::Buy, 100.0));
+         }},
+        {{3, "XYZ"},
+         [](StrategyContext& ctx) {
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Buy, 100.0, 92.0)));
+             ctx.submit_order(stop_gtc("XYZ", OrderSide::Sell, 200.0, 90.0));
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Sell, 70.0, 150.0)));
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Sell, 70.0, 160.0)));
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Sell, 70.0, 170.0)));
+             ctx.submit_order(stop_gtc("XYZ", OrderSide::Buy, 10.0, 120.0));
+         }},
+        {{4, "XYZ"}, [&](StrategyContext& ctx) {
+             if (open_after.empty()) {
+                 for (const auto& open : ctx.get_open_orders()) {
+                     open_after.emplace_back(open.type, open.quantity);
+                 }
+             }
+         }}}));
+    const auto r = engine.run();
+    EXPECT_EQ(open_after,
+              (std::vector<std::pair<OrderType, double>>{
+                  {OrderType::Stop, 100.0}, {OrderType::Limit, 70.0}, {OrderType::Limit, 30.0}}));
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->quantity, 0.0);
+    EXPECT_DOUBLE_EQ(r.final_nav, 98500.0); // stopped out at 85, not held down to 50
+}
+
+// ============================================================================
+// Net exposure of a hedged book (#47 H1)
+// ============================================================================
+
+// Exits only close, which the net limit never forbids, so resting ones do not use it up.
+TEST(IntegrationTest, HedgedBookWithRestingExitsStillTrades) {
+    for (const bool with_exits : {false, true}) {
+        auto config = frictionless(1e6);
+        config.risk.limits.portfolio.max_net_exposure = 20000.0;
+        BacktestEngine engine(config);
+        std::vector<std::tuple<int, std::string, double>> bars;
+        for (int day = 2; day <= 8; ++day) {
+            for (const char* symbol : {"XYZ", "ABC", "NEW"}) {
+                bars.emplace_back(day, symbol, 100.0);
+            }
+        }
+        engine.set_data_feed(january(std::move(bars)));
+        std::vector<bool> accepted;
+        CalendarStrategy::Script script;
+        for (int day = 2; day <= 7; ++day) { // in slices, each leg within the limit
+            script[{day, "NEW"}] = [](StrategyContext& ctx) {
+                ctx.submit_order(market("XYZ", OrderSide::Buy, 150.0));
+                ctx.submit_order(market("ABC", OrderSide::Sell, 150.0));
+            };
+        }
+        script[{8, "NEW"}] = [&](StrategyContext& ctx) {
+            const double hedge = ctx.portfolio.position("XYZ")->quantity;
+            ASSERT_DOUBLE_EQ(hedge, 900.0);
+            auto submit = [&](const Order& order) {
+                accepted.push_back(ctx.submit_order(order) != OrderId{0});
+            };
+            if (with_exits) {
+                ctx.submit_order(stop_gtc("XYZ", OrderSide::Sell, hedge, 80.0));
+                ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Sell, hedge, 150.0)));
+                ctx.submit_order(stop_gtc("ABC", OrderSide::Buy, hedge, 120.0));
+            }
+            submit(market("NEW", OrderSide::Buy, 10.0));
+            submit(market("NEW", OrderSide::Sell, 10.0));
+            submit(market("XYZ", OrderSide::Buy, 10.0));
+            submit(market("NEW", OrderSide::Buy, 200.0)); // 22000 net
+        };
+        engine.add_strategy(std::make_unique<CalendarStrategy>(std::move(script)));
+        engine.run();
+        EXPECT_EQ(accepted, (std::vector<bool>{true, true, true, false})) << with_exits;
+    }
+}
+
+// ============================================================================
+// Non-finite market data (#47 H2, H3)
+// ============================================================================
+
+constexpr double NOT_A_NUMBER = std::numeric_limits<double>::quiet_NaN();
+
+TEST(IntegrationTest, NanBarFillsNothingAndLeavesCashAlone) {
+    BacktestEngine engine(frictionless());
+    engine.set_data_feed(
+        january({{2, "XYZ", 100}, {3, "XYZ", NOT_A_NUMBER}, {4, "XYZ", 100}, {5, "XYZ", 40}}));
+    engine.add_strategy(std::make_unique<CalendarStrategy>(CalendarStrategy::Script{
+        {{2, "XYZ"}, [](StrategyContext& ctx) {
+             ctx.submit_order(order_gtc(make_limit_order("XYZ", OrderSide::Buy, 10.0, 50.0)));
+         }}}));
+    const auto r = engine.run();
+    EXPECT_EQ(r.total_trades, 1);
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().cash(Currency::USD), 100000.0 - 10.0 * 40.0);
+    EXPECT_DOUBLE_EQ(r.final_nav, 100000.0);
+}
+
+TEST(IntegrationTest, NanMarkDoesNotSwitchOffPreTradeLimits) {
+    auto check = [](auto configure) {
+        auto config = frictionless();
+        configure(config.risk.limits);
+        BacktestEngine engine(config);
+        engine.set_data_feed(january({{2, "XYZ", 100},
+                                      {2, "ABC", 100},
+                                      {3, "XYZ", NOT_A_NUMBER},
+                                      {3, "ABC", 100},
+                                      {4, "XYZ", NOT_A_NUMBER},
+                                      {4, "ABC", 100}}));
+        OrderId big{99};
+        OrderId reduce{0};
+        engine.add_strategy(std::make_unique<CalendarStrategy>(CalendarStrategy::Script{
+            {{2, "ABC"},
+             [](StrategyContext& ctx) {
+                 ctx.submit_order(order_gtc(market("XYZ", OrderSide::Buy, 10.0)));
+                 ctx.submit_order(market("ABC", OrderSide::Buy, 10.0));
+             }},
+            {{4, "ABC"}, [&](StrategyContext& ctx) {
+                 big = ctx.submit_order(market("ABC", OrderSide::Buy, 5000.0));
+                 reduce = ctx.submit_order(market("ABC", OrderSide::Sell, 10.0));
+             }}}));
+        engine.run();
+        EXPECT_EQ(big, OrderId{0});
+        EXPECT_NE(reduce, OrderId{0});
+    };
+    check([](auto& l) { l.portfolio.max_gross_exposure = 20000.0; });
+    check([](auto& l) { l.portfolio.max_leverage = 0.2; });
+    check([](auto& l) { l.portfolio.max_net_exposure = 20000.0; });
+    check([](auto& l) { l.portfolio.max_long_exposure = 20000.0; });
+    check([](auto& l) { l.concentration.default_max_sector_pct = 0.2; });
+    check([](auto& l) { l.concentration.default_max_currency_pct = 0.2; });
+}
+
+TEST(IntegrationTest, NanMarkDoesNotSwitchOffLossMonitoring) {
+    auto run = [](auto configure) {
+        auto config = frictionless();
+        configure(config.risk.limits.pnl);
+        BacktestEngine engine(config);
+        // AAA goes dark while XYZ, the main holding, falls.
+        engine.set_data_feed(january({{2, "XYZ", 100},
+                                      {2, "AAA", 100},
+                                      {3, "XYZ", 100},
+                                      {3, "AAA", 100},
+                                      {4, "XYZ", 100},
+                                      {4, "AAA", NOT_A_NUMBER},
+                                      {5, "XYZ", 50},
+                                      {5, "AAA", NOT_A_NUMBER},
+                                      {6, "XYZ", 50},
+                                      {6, "AAA", 100}}));
+        auto strategy = std::make_unique<CalendarStrategy>(
+            CalendarStrategy::Script{{{2, "AAA"}, [](StrategyContext& ctx) {
+                                          ctx.submit_order(market("XYZ", OrderSide::Buy, 900.0));
+                                          ctx.submit_order(market("AAA", OrderSide::Buy, 10.0));
+                                      }}});
+        auto* raw = strategy.get();
+        engine.add_strategy(std::move(strategy));
+        engine.run();
+        std::vector<std::string> names;
+        for (const auto& action : raw->actions) {
+            names.push_back(action.limit_name);
+        }
+        return names;
+    };
+    EXPECT_EQ(run([](auto& pnl) { pnl.max_drawdown_pct = 0.10; }),
+              std::vector<std::string>{"max_drawdown"});
+    EXPECT_EQ(run([](auto& pnl) { pnl.max_daily_loss_pct = 0.10; }),
+              std::vector<std::string>{"max_daily_loss"});
+}
+
+TEST(IntegrationTest, FxRateGoingNanKeepsTheLastRate) {
+    class FadingFx : public finkit::risk::StaticFXProvider {
+    public:
+        explicit FadingFx(const bool& dark) : dark_(dark) {}
+        auto rate(Currency from, Currency to) const -> double override {
+            return dark_ && from != to ? NOT_A_NUMBER : StaticFXProvider::rate(from, to);
+        }
+        auto convert(double amount, Currency from, Currency to) const -> double override {
+            return amount * rate(from, to);
+        }
+
+    private:
+        const bool& dark_;
+    };
+    bool dark = false;
+    auto config = frictionless();
+    config.risk.instrument_info["EFOO"].currency = Currency::EUR;
+    config.risk.limits.pnl.max_drawdown_pct = 0.10;
+    config.risk.limits.portfolio.max_gross_exposure = 150000.0;
+    BacktestEngine engine(config);
+    auto fx = std::make_unique<FadingFx>(dark);
+    fx->set_rate(Currency::EUR, Currency::USD, 1.25);
+    engine.set_fx_provider(std::move(fx));
+    engine.set_data_feed(
+        january({{2, "EFOO", 100}, {3, "EFOO", 100}, {4, "EFOO", 100}, {5, "EFOO", 60}}));
+    OrderId big{99};
+    auto strategy = std::make_unique<CalendarStrategy>(
+        CalendarStrategy::Script{{{2, "EFOO"},
+                                  [](StrategyContext& ctx) {
+                                      ctx.submit_order(market("EFOO", OrderSide::Buy, 800.0));
+                                  }},
+                                 {{3, "EFOO"},
+                                  [&](StrategyContext&) {
+                                      dark = true;
+                                  }},
+                                 {{4, "EFOO"}, [&](StrategyContext& ctx) {
+                                      big = ctx.submit_order(market("EFOO", OrderSide::Buy, 800.0));
+                                  }}});
+    auto* raw = strategy.get();
+    engine.add_strategy(std::move(strategy));
+    const auto r = engine.run();
+    EXPECT_EQ(big, OrderId{0});
+    EXPECT_EQ(raw->actions.size(), 1u); // the fall to 60 still triggers a liquidation
+    EXPECT_DOUBLE_EQ(r.final_nav, 100000.0 + 1.25 * 800.0 * (60.0 - 100.0));
+}
+
+// ============================================================================
+// Fills do not re-mark the position (#47 H4)
+// ============================================================================
+
+TEST(IntegrationTest, FillPriceIsNotAMark) {
+    auto config = frictionless(5e6);
+    config.half_spread_bps = 50.0;
+    config.risk.limits.pnl.max_drawdown_pct = 0.005;
+    BacktestEngine engine(config);
+    engine.set_data_feed(january(
+        {{2, "XYZ", 100}, {3, "XYZ", 100}, {4, "XYZ", 100}, {5, "XYZ", 100}, {8, "XYZ", 100}}));
+    std::vector<double> navs;
+    auto strategy = std::make_unique<CalendarStrategy>(
+        CalendarStrategy::Script{{{2, "XYZ"},
+                                  [](StrategyContext& ctx) {
+                                      ctx.submit_order(market("XYZ", OrderSide::Buy, 40000.0));
+                                  }},
+                                 {{3, "XYZ"},
+                                  [](StrategyContext& ctx) {
+                                      ctx.submit_order(market("XYZ", OrderSide::Buy, 1.0));
+                                  }},
+                                 {{5, "XYZ"}, [](StrategyContext& ctx) {
+                                      ctx.submit_order(market("XYZ", OrderSide::Buy, 1.0));
+                                  }}});
+    strategy->observe = [&](const BarEvent&, StrategyContext& ctx) {
+        navs.push_back(ctx.portfolio.nav(ctx.fx));
+    };
+    engine.add_strategy(std::move(strategy));
+    const auto r = engine.run();
+    // Each fill costs its half-spread at once, on the last bar too, and nothing else.
+    EXPECT_EQ(navs, (std::vector<double>{5e6, 4.98e6, 4.98e6 - 0.5, 4.98e6 - 0.5, 4.98e6 - 1.0}));
+    EXPECT_DOUBLE_EQ(r.final_nav, 4.98e6 - 1.0);
+    EXPECT_EQ(r.forced_liquidations, 0);
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->market_price, 100.0);
+}
+
+// ============================================================================
+// Order validation at submission (#47 M3, M7, L3)
+// ============================================================================
+
+TEST(IntegrationTest, UnusableOrdersAreRejectedAndCounted) {
+    std::vector<Order> bad;
+    bad.push_back(make_limit_order("XYZ", OrderSide::Buy, 1.0, NOT_A_NUMBER));
+    bad.push_back(market("XYZ", OrderSide::Buy, 1.0));
+    bad.back().type = OrderType::Limit; // no price
+    bad.push_back(market("XYZ", OrderSide::Buy, 1.0));
+    bad.back().type = OrderType::Stop; // no trigger
+    bad.push_back(market("XYZ", OrderSide::Buy, 1.0));
+    bad.back().tif = TimeInForce::GTD; // unsupported: no expiry date to honour
+    bad.push_back(market("XYZ", OrderSide::Buy, 1.0));
+    bad.back().tif = TimeInForce::OPG;
+    BacktestEngine engine(frictionless());
+    engine.set_data_feed(january({{2, "XYZ", 100}, {3, "XYZ", 100}}));
+    std::vector<OrderId> ids;
+    engine.add_strategy(std::make_unique<CalendarStrategy>(
+        CalendarStrategy::Script{{{2, "XYZ"}, [&](StrategyContext& ctx) {
+                                      for (const auto& order : bad) {
+                                          ids.push_back(ctx.submit_order(order));
+                                      }
+                                  }}}));
+    const auto r = engine.run();
+    EXPECT_EQ(ids, std::vector<OrderId>(bad.size(), OrderId{0}));
+    EXPECT_EQ(r.orders_rejected, static_cast<int>(bad.size()));
+    EXPECT_EQ(r.total_trades, 0);
+}
+
+/// Submits `orders` from on_start() and records which were accepted.
+class OnStartStrategy : public IStrategy {
+public:
+    explicit OnStartStrategy(std::vector<Order> orders) : orders_(std::move(orders)) {}
+    auto name() const -> std::string override { return "OnStart"; }
+    auto id() const -> std::string override { return "on_start"; }
+    void on_start(StrategyContext& ctx) override {
+        for (const auto& order : orders_) {
+            accepted.push_back(ctx.submit_order(order) != OrderId{0});
+        }
+    }
+    void on_bar(const BarEvent& bar, StrategyContext& /*ctx*/) override { bars.push_back(bar); }
+    void on_trading_day_start(const ql::Date& date, StrategyContext& /*ctx*/) override {
+        days.push_back(date.dayOfMonth());
+    }
+    std::vector<bool> accepted;
+    std::vector<BarEvent> bars;
+    std::vector<int> days;
+
+private:
+    std::vector<Order> orders_;
+};
+
+TEST(IntegrationTest, OrdersWithoutAnyPriceCannotEvadeNotionalLimits) {
+    auto config = frictionless();
+    config.risk.limits.default_position_limits.max_notional = 1000.0;
+    BacktestEngine engine(config);
+    engine.set_data_feed(january({{2, "XYZ", 100}, {3, "XYZ", 100}}));
+    auto owned = std::make_unique<OnStartStrategy>(std::vector<Order>{
+        make_limit_order("XYZ", OrderSide::Sell, 500.0, 0.01), // a floor, not an estimate
+        market("XYZ", OrderSide::Buy, 9000.0),
+        make_limit_order("XYZ", OrderSide::Buy, 9.0, 100.0),  // pays 900 at most
+        market("XYZ", OrderSide::Buy, 1.0),                   // that limit is not its own
+        make_limit_order("XYZ", OrderSide::Buy, 2.0, 10.0)}); // 11 at up to 100 each
+    auto* strategy = owned.get();
+    engine.add_strategy(std::move(owned));
+    engine.run();
+    EXPECT_EQ(strategy->accepted, (std::vector<bool>{false, false, true, false, false}));
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->quantity, 9.0);
+}
+
+// ============================================================================
+// Run window and first day (#47 M4, M5, L1)
+// ============================================================================
+
+TEST(IntegrationTest, RunIsBoundedByStartAndEndDateInclusive) {
+    auto config = frictionless();
+    config.start_date = ql::Date(3, ql::January, 2024);
+    config.end_date = ql::Date(4, ql::January, 2024);
+    BacktestEngine engine(config);
+    auto feed = january({{1, "XYZ", 1}, {2, "XYZ", 2}, {3, "XYZ", 3}});
+    auto late = make_bar("XYZ", 2024, 1, 4, 4, 4, 4, 4);
+    late.timestamp = make_timestamp(2024, 1, 4, 23); // still 4 January
+    feed->add_bar(late);
+    feed->add_bar(make_bar("XYZ", 2024, 1, 5, 5, 5, 5, 5));
+    engine.set_data_feed(std::move(feed));
+    auto owned = std::make_unique<OnStartStrategy>(std::vector<Order>{});
+    auto* strategy = owned.get();
+    engine.add_strategy(std::move(owned));
+    engine.run();
+    ASSERT_EQ(strategy->bars.size(), 2u);
+    EXPECT_DOUBLE_EQ(strategy->bars[0].close, 3.0);
+    EXPECT_DOUBLE_EQ(strategy->bars[1].close, 4.0);
+    EXPECT_EQ(strategy->days, (std::vector<int>{3, 4}));
+}
+
+TEST(IntegrationTest, UnsetDatesDoNotBoundTheRun) {
+    auto config = frictionless();
+    config.start_date = ql::Date();
+    config.end_date = ql::Date();
+    BacktestEngine engine(config);
+    engine.set_data_feed(january({{2, "XYZ", 100}, {3, "XYZ", 100}}));
+    auto owned = std::make_unique<OnStartStrategy>(std::vector<Order>{});
+    auto* strategy = owned.get();
+    engine.add_strategy(std::move(owned));
+    engine.run();
+    EXPECT_EQ(strategy->bars.size(), 2u);
+    EXPECT_EQ(strategy->days, (std::vector<int>{2, 3}));
+}
+
+TEST(IntegrationTest, OnStartOrdersUseTheListingStatusAtTheFirstBar) {
+    auto config = frictionless();
+    config.listing_windows["XYZ"].listed_from = make_timestamp(2010, 1, 4);
+    config.listing_windows["IPO"].listed_from = make_timestamp(2024, 1, 3);
+    config.listing_windows["OLD"].delisted_at = make_timestamp(2020, 1, 3);
+    BacktestEngine engine(config);
+    engine.set_data_feed(january({{2, "XYZ", 100}, {3, "XYZ", 100}}));
+    auto owned = std::make_unique<OnStartStrategy>(
+        std::vector<Order>{market("XYZ", OrderSide::Buy, 1.0), market("IPO", OrderSide::Buy, 1.0),
+                           market("OLD", OrderSide::Buy, 1.0)});
+    auto* strategy = owned.get();
+    engine.add_strategy(std::move(owned));
+    engine.run();
+    EXPECT_EQ(strategy->accepted, (std::vector<bool>{true, false, false}));
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->quantity, 1.0);
+}
+
+// A filled stop reused as a template must not pass for a protective one: its stale
+// fill history says nothing is left to trade, which "fits" any position.
+TEST(IntegrationTest, ReusedStopTemplateIsCheckedAtItsFullSize) {
+    auto config = frictionless();
+    config.borrow["XYZ"].hard_to_borrow = true;
+    auto used = stop_gtc("XYZ", OrderSide::Sell, 500.0, 90.0);
+    used.filled_quantity = 500.0;
+    used.reduce_only = true; // not the strategy's to claim either
+    const auto out = run_with_stop(config, 100.0, {used}, 101.0, 85.0);
+    EXPECT_EQ(out.accepted, std::vector<bool>{false});
+    EXPECT_DOUBLE_EQ(out.quantity, 100.0);
+}
+
+TEST(IntegrationTest, FillModelIsConfigurable) {
+    BacktestEngine engine(frictionless());
+    engine.set_fill_model(std::make_unique<NextBarOpenFillModel>());
+    auto feed = january({{2, "XYZ", 100}});
+    feed->add_bar(make_bar("XYZ", 2024, 1, 3, 101, 105, 99, 104));
+    engine.set_data_feed(std::move(feed));
+    engine.add_strategy(std::make_unique<FixedBuyStrategy>("XYZ", 10.0));
+    const auto r = engine.run();
+    EXPECT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->avg_cost, 101.0);
+    EXPECT_DOUBLE_EQ(r.final_nav, 100000.0 + 10.0 * (104.0 - 101.0)); // marked at the close
+}
+
+TEST(IntegrationTest, OutOfRangeBarsAreCounted) {
+    auto config = frictionless();
+    config.start_date = ql::Date(3, ql::January, 2024);
+    config.end_date = ql::Date(3, ql::January, 2024);
+    BacktestEngine engine(config);
+    engine.set_data_feed(january({{1, "XYZ", 1}, {2, "XYZ", 2}, {3, "XYZ", 3}, {4, "XYZ", 4}}));
+    EXPECT_EQ(engine.run().out_of_range_bars_dropped, 3);
+    EXPECT_EQ(engine.run().out_of_range_bars_dropped, 3);
+}
+
+TEST(IntegrationTest, BarsWithoutAFiniteCloseAreCounted) {
+    BacktestEngine engine(frictionless());
+    auto feed = january({{2, "XYZ", 100}, {3, "XYZ", NOT_A_NUMBER}, {4, "XYZ", HUGE_VAL}});
+    feed->add_bar(make_bar("XYZ", 2024, 1, 5, NOT_A_NUMBER, 100, 100, 100)); // still marks
+    engine.set_data_feed(std::move(feed));
+    EXPECT_EQ(engine.run().non_finite_closes, 2);
+    EXPECT_EQ(engine.run().non_finite_closes, 2);
+}
+
+// Everything a run leaves behind that could tip a decision in the next one: positions
+// and orders in the projected book, positions known to the execution engine (which
+// make a stop protective) and FX rates kept for gaps.
+TEST(IntegrationTest, RerunDecidesLikeTheFirstRun) {
+    int today = 0;
+    class LateFx : public finkit::risk::IFXRateProvider {
+    public:
+        explicit LateFx(const int& today) : today_(today) {}
+        auto rate(Currency from, Currency to) const -> double override {
+            return from == to ? 1.0 : today_ < 4 ? NOT_A_NUMBER : 1.25;
+        }
+        auto convert(double amount, Currency from, Currency to) const -> double override {
+            return amount * rate(from, to);
+        }
+
+    private:
+        const int& today_;
+    };
+    auto config = frictionless();
+    config.risk.limits.portfolio.max_gross_exposure = 10000.0;
+    config.risk.instrument_info["EUR"].currency = Currency::EUR;
+    config.borrow["XYZ"].hard_to_borrow = true;
+    BacktestEngine engine(config);
+    engine.set_fx_provider(std::make_unique<LateFx>(today));
+    engine.set_data_feed(january({{2, "XYZ", 100},
+                                  {2, "ABC", 100},
+                                  {2, "EUR", 100},
+                                  {3, "XYZ", 100},
+                                  {3, "ABC", 100},
+                                  {4, "XYZ", 100},
+                                  {4, "ABC", 100},
+                                  {4, "LATE", 100},
+                                  {4, "EUR", 100},
+                                  {5, "XYZ", 100},
+                                  {5, "LATE", 100}}));
+    std::vector<bool> accepted;
+    auto submit = [&](StrategyContext& ctx, const Order& order) {
+        accepted.push_back(ctx.submit_order(order) != OrderId{0});
+    };
+    auto owned = std::make_unique<CalendarStrategy>(CalendarStrategy::Script{
+        {{2, "EUR"},
+         [&](StrategyContext& ctx) {
+             submit(ctx, market("EUR", OrderSide::Buy, 1.0));           // no rate yet
+             submit(ctx, stop_gtc("XYZ", OrderSide::Sell, 40.0, 90.0)); // flat: a short entry
+             submit(ctx, market("ABC", OrderSide::Buy, 60.0));          // only if nothing is held
+         }},
+        {{3, "ABC"},
+         [&](StrategyContext& ctx) {
+             submit(ctx, market("ABC", OrderSide::Sell, 60.0));
+         }},
+        {{4, "EUR"}, [&](StrategyContext& ctx) {
+             submit(ctx, market("XYZ", OrderSide::Buy, 40.0));
+             submit(ctx, market("LATE", OrderSide::Buy, 45.0)); // no bar on day 2 to refresh it
+             submit(ctx, order_gtc(make_limit_order("EUR", OrderSide::Buy, 5.0, 50.0)));
+         }}});
+    // The first bar of each day precedes the scripted ones.
+    owned->observe = [&](const BarEvent& /*bar*/, StrategyContext& ctx) {
+        today = ctx.current_date.dayOfMonth();
+    };
+    engine.add_strategy(std::move(owned));
+    const auto first = engine.run();
+    const auto decisions = std::exchange(accepted, {});
+    EXPECT_EQ(decisions, (std::vector<bool>{false, false, true, true, true, true, true}));
+    ASSERT_DOUBLE_EQ(engine.get_portfolio().position("XYZ")->quantity, 40.0); // left behind
+    ASSERT_DOUBLE_EQ(engine.get_portfolio().position("LATE")->quantity, 45.0);
+    today = 0;
+    const auto second = engine.run();
+    EXPECT_EQ(accepted, decisions);
+    EXPECT_EQ(second.total_trades, first.total_trades);
+    EXPECT_EQ(second.orders_rejected, first.orders_rejected);
+    EXPECT_DOUBLE_EQ(second.final_nav, first.final_nav);
+}
+
+// Risk engines that only know positions() still see the working orders.
+TEST(IntegrationTest, CustomRiskEngineSeesProjectedPositions) {
+    using namespace finkit::risk;
+    class PositionsOnly : public StandardRiskEngine {
+    public:
+        explicit PositionsOnly(std::vector<std::map<std::string, double>>& seen) : seen_(seen) {}
+        auto check_pre_trade(const Order& /*order*/, const IPortfolio& portfolio,
+                             const IFXRateProvider& /*fx*/) -> RiskCheckResult override {
+            auto& quantities = seen_.emplace_back();
+            for (const auto& [symbol, pos] : portfolio.positions()) {
+                quantities[symbol] = pos.quantity;
+            }
+            return {};
+        }
+
+    private:
+        std::vector<std::map<std::string, double>>& seen_;
+    };
+    std::vector<std::map<std::string, double>> seen;
+    BacktestEngine engine(frictionless());
+    engine.set_risk_engine(std::make_unique<PositionsOnly>(seen));
+    engine.set_data_feed(january({{2, "XYZ", 100}, {2, "ABC", 100}}));
+    engine.add_strategy(std::make_unique<CalendarStrategy>(
+        CalendarStrategy::Script{{{2, "ABC"}, [](StrategyContext& ctx) {
+                                      ctx.submit_order(market("XYZ", OrderSide::Buy, 10.0));
+                                      ctx.submit_order(market("XYZ", OrderSide::Sell, 30.0));
+                                      ctx.submit_order(market("ABC", OrderSide::Buy, 1.0));
+                                      ctx.submit_order(market("XYZ", OrderSide::Buy, 1.0));
+                                  }}}));
+    engine.run();
+    ASSERT_EQ(seen.size(), 4u);
+    EXPECT_DOUBLE_EQ(seen[2].at("XYZ"), -30.0); // another symbol: the larger outcome
+    EXPECT_DOUBLE_EQ(seen[3].at("XYZ"), 10.0);  // the order's own: its own side only
 }
 
 } // namespace

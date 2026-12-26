@@ -50,7 +50,8 @@ auto run() -> BacktestResult {
 
 ```cpp
 struct BacktestConfig {
-    // Time range
+    // Time range: UTC calendar dates, both inclusive; bars outside are dropped.
+    // A null date leaves that side open.
     ql::Date start_date;
     ql::Date end_date;
 
@@ -62,7 +63,12 @@ struct BacktestConfig {
     // Execution costs
     double slippage_bps{0.5};            // Slippage in basis points
     double commission_per_share{0.0};     // Per-share commission
-    double commission_pct{0.0};           // Percentage commission
+    double commission_pct{0.0};           // Commission as a fraction of value
+    double half_spread_bps{0.0};          // Bid/ask half-spread
+
+    // Universe and short selling
+    map<string, ListingWindow> listing_windows;
+    map<string, BorrowConfig> borrow;
 
     // Risk config (see risk section below)
     RiskConfig risk;
@@ -73,6 +79,15 @@ struct BacktestConfig {
     bool persist_positions{true};
     int equity_snapshot_frequency_bars{1};
 };
+```
+
+### Fill Model
+
+Orders fill at the close of the symbol's next bar by default. To fill at its open:
+
+```cpp
+// needs: import finkit.trading;
+engine.set_fill_model(std::make_unique<finkit::trading::NextBarOpenFillModel>());
 ```
 
 ### Multi-Currency Setup
@@ -165,17 +180,29 @@ private:
 ```cpp
 BacktestConfig config;
 
+auto& limits = config.risk.limits;
+
 // Pre-trade limits
-config.risk.max_position_pct = 0.10;        // 10% max per position
-config.risk.max_order_pct = 0.05;           // 5% max per order
-config.risk.max_gross_leverage = 2.0;       // 200% gross exposure
+limits.default_position_limits.max_concentration_pct = 0.10; // 10% of NAV per position
+limits.position_limits["SPY"].max_concentration_pct = 0.25;  // Replaces the default for SPY
+limits.portfolio.max_leverage = 2.0;                         // Gross exposure / NAV
+limits.portfolio.max_net_exposure = 500000.0;                // In base currency
 
 // Active monitoring
-config.risk.max_drawdown_pct = 0.20;        // 20% max drawdown
-config.risk.drawdown_policy = BreachPolicy::Liquidate;
+limits.pnl.max_daily_loss_pct = 0.03; // Only reducing orders for the rest of the day
+limits.pnl.max_drawdown_pct = 0.20;   // Liquidates the book
+
+// Reference data: currency, sector and ADV per symbol
+config.risk.instrument_info["SPY"] = {.currency = Currency::USD, .sector = "Index"};
 ```
 
-See [Backtest Lifecycle](../concepts/backtest-lifecycle.md#risk-engine-modes) for details on risk engine behavior.
+The response to each breach is fixed; `RiskConfig::handlers` and the `check_*` fields
+are not consulted. Limits also count orders that are still working, and limits on
+value reject orders in symbols without a price.
+
+See [Backtest Lifecycle](../concepts/backtest-lifecycle.md#risk-engine-modes) for details on risk engine behavior, and
+[Protective Stops](../concepts/backtest-lifecycle.md#protective-stops) for how stops
+and exits share a position.
 
 ## Running Multiple Strategies
 
@@ -230,17 +257,21 @@ std::cout << "Forced Liquidations: " << result.forced_liquidations << "\n";
 
 ## Custom FX Provider
 
-For multi-currency backtests with dynamic rates:
+For multi-currency backtests with dynamic rates. The engine does not tell the provider
+the time; call `set_time()` yourself, e.g. from your strategy's `on_bar()`. Where a rate
+is missing, return NaN: the engine then keeps using the last valid one it asked for.
 
 ```cpp
 class HistoricalFXProvider : public IFXRateProvider {
 public:
     void set_time(Timestamp ts) { current_time_ = ts; }
 
+    auto rate(Currency from, Currency to) const -> double override {
+        return from == to ? 1.0 : get_rate(from, to, current_time_);
+    }
+
     auto convert(double amount, Currency from, Currency to) const -> double override {
-        if (from == to) return amount;
-        double rate = get_rate(from, to, current_time_);
-        return amount * rate;
+        return amount * rate(from, to);
     }
 
 private:

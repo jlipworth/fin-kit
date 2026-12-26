@@ -11,6 +11,7 @@ module;
 #include <map>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 export module finkit.trading:types;
@@ -53,7 +54,14 @@ struct OrderId {
 enum class OrderSide { Buy, Sell };
 enum class OrderType { Market, Limit, Stop, StopLimit, MOC, LOC };
 enum class OrderStatus { Pending, Submitted, Working, PartialFill, Filled, Cancelled, Rejected };
-enum class TimeInForce { Day, GTC, IOC, FOK, GTD, OPG };
+enum class TimeInForce {
+    Day,
+    GTC,
+    IOC,
+    FOK,
+    GTD, // Unsupported (Order carries no expiry date): rejected at submission
+    OPG  // Unsupported (no opening auction is modelled): rejected at submission
+};
 
 /// Order specification
 struct Order {
@@ -88,6 +96,62 @@ struct Order {
     /// touched on an earlier bar. From then on the order behaves as its base
     /// (market/limit) type, even if the market moves back across the stop.
     bool stop_triggered{false};
+
+    /// Protective-stop bookkeeping owned by the execution engine, which overwrites
+    /// whatever a caller sets; see BacktestExecutionEngine. Such an order can
+    /// close the position but never open one.
+    bool reduce_only{false};
+};
+
+/// Whether the order type waits for a stop trigger before it can trade.
+[[nodiscard]] auto is_stop_type(OrderType type) -> bool {
+    return type == OrderType::Stop || type == OrderType::StopLimit;
+}
+
+/// Whether the order type carries a binding limit price (Limit, StopLimit
+/// after its trigger, and Limit-On-Close).
+[[nodiscard]] auto has_limit_semantics(OrderType type) -> bool {
+    return type == OrderType::Limit || type == OrderType::StopLimit || type == OrderType::LOC;
+}
+
+/// Why an order can never be worked, or nullopt if it can. The one definition of
+/// a well-formed order: quantity positive and finite, every price finite, the
+/// prices its type needs present, and a supported time in force.
+[[nodiscard]] auto order_error(const Order& order) -> optional<string> {
+    if (!(std::isfinite(order.quantity) && order.quantity > 0.0)) {
+        return "order quantity must be positive and finite";
+    }
+    if ((order.limit_price && !std::isfinite(*order.limit_price)) ||
+        (order.stop_price && !std::isfinite(*order.stop_price))) {
+        return "order prices must be finite";
+    }
+    if (has_limit_semantics(order.type) && !order.limit_price) {
+        return "order type requires a limit price";
+    }
+    if (is_stop_type(order.type) && !order.stop_price) {
+        return "order type requires a stop price";
+    }
+    if (order.tif == TimeInForce::GTD || order.tif == TimeInForce::OPG) {
+        return "time in force GTD/OPG is not supported";
+    }
+    return std::nullopt;
+}
+
+/// Symbols touched since the last drain(), each reported once. Lets a derived view
+/// refresh exactly what changed instead of being told by every caller.
+class ChangedSymbols {
+public:
+    void add(const string& symbol) { symbols_.insert(symbol); }
+
+    template <typename Visitor> void drain(Visitor&& visit) {
+        for (const auto& symbol : symbols_) {
+            visit(symbol);
+        }
+        symbols_.clear();
+    }
+
+private:
+    std::unordered_set<string> symbols_;
 };
 
 /// Order creation helpers. These are pure: created_at is whatever the caller

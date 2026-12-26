@@ -8,7 +8,7 @@
 /// - finkit.trading:types  - Order, Fill, Position, Instrument types
 /// - finkit.trading:engine - IExecutionEngine and BacktestExecutionEngine
 ///
-/// @see docs/frameworks/trading.md for documentation
+/// @see docs/concepts/backtest-lifecycle.md for how the backtest engine uses it
 
 module;
 

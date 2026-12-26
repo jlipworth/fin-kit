@@ -43,6 +43,7 @@ namespace stats = finkit::stats;
 
 using finkit::risk::IFXRateProvider;
 using finkit::risk::IRiskEngine;
+using finkit::risk::LastValidFXProvider;
 using finkit::risk::RiskDecision;
 using finkit::risk::StandardRiskEngine;
 using finkit::risk::StaticFXProvider;
@@ -50,6 +51,7 @@ using finkit::trading::BacktestExecutionConfig;
 using finkit::trading::BacktestExecutionEngine;
 using finkit::trading::BarEvent;
 using finkit::trading::Fill;
+using finkit::trading::IFillModel;
 using finkit::trading::Order;
 using finkit::trading::OrderId;
 using finkit::trading::Position;
@@ -111,52 +113,151 @@ using std::optional;
 using std::string;
 
 using finkit::risk::IFXRateProvider;
+using finkit::risk::IRiskEngine;
+using finkit::risk::ProjectedBook;
+using finkit::risk::SymbolExposure;
 using finkit::trading::BacktestExecutionEngine;
 using finkit::trading::Order;
 using finkit::trading::OrderSide;
 using finkit::trading::Position;
 using finkit::types::Currency;
 
+/// The positions, prices and working orders of a run as one ProjectedBook. Brought up
+/// to date on demand from the symbols that the portfolio and the execution engine
+/// report as changed, so it can neither go stale nor cost a pass over the book per
+/// order. Runs without portfolio-level limits never build it.
+class WorkingBook {
+public:
+    WorkingBook(Portfolio& portfolio, BacktestExecutionEngine& execution,
+                const IRiskEngine& risk_engine,
+                const map<string, finkit::risk::InstrumentRiskInfo>& instruments,
+                ProjectedBook& book)
+        : portfolio_(portfolio), execution_(execution), risk_engine_(risk_engine),
+          instruments_(instruments), book_(book) {}
+
+    /// What the working orders in `symbol` could make of its position.
+    [[nodiscard]] auto exposure(const string& symbol) const -> SymbolExposure {
+        SymbolExposure result;
+        result.currency = currency(symbol);
+        const Position* held = portfolio_.find_position(symbol);
+        if (held != nullptr) {
+            result.position = held->quantity;
+        }
+        double highest_limit = 0.0;
+        bool capped = true; // every order is a buy with a limit price
+        execution_.visit_open_orders(symbol, [&](const Order& open) {
+            if (!open.reduce_only) {
+                (open.side == OrderSide::Buy ? result.buys : result.sells) +=
+                    open.quantity - open.filled_quantity;
+            }
+            capped = capped && open.side == OrderSide::Buy && open.limit_price.has_value();
+            highest_limit = std::max(highest_limit, std::abs(open.limit_price.value_or(0.0)));
+        });
+        if (const double last = portfolio_.last_price(symbol); last != 0.0) {
+            result.price = std::abs(last);
+        } else if (held != nullptr && !held->is_flat()) {
+            result.price = std::abs(held->market_price); // worthless, or never marked
+        } else if (capped && highest_limit > 0.0) {
+            result.price = highest_limit;
+        }
+        return result;
+    }
+
+    [[nodiscard]] auto projected() const -> const ProjectedBook& {
+        auto refresh = [this](const string& symbol) {
+            const auto* info = risk_engine_.instrument_info(symbol);
+            SymbolExposure current = exposure(symbol);
+            if (info != nullptr) {
+                current.currency = info->currency;
+            }
+            book_.set(symbol, info != nullptr ? info->sector : string{}, current);
+        };
+        portfolio_.drain_changed_symbols(refresh);
+        execution_.drain_changed_symbols(refresh);
+        return book_;
+    }
+
+    [[nodiscard]] auto portfolio() const -> const Portfolio& { return portfolio_; }
+
+private:
+    [[nodiscard]] auto currency(const string& symbol) const -> Currency {
+        auto it = instruments_.find(symbol);
+        return it != instruments_.end() ? it->second.currency : portfolio_.base_currency();
+    }
+
+    Portfolio& portfolio_;
+    BacktestExecutionEngine& execution_;
+    const IRiskEngine& risk_engine_;
+    const map<string, finkit::risk::InstrumentRiskInfo>& instruments_;
+    ProjectedBook& book_;
+};
+
 /// The portfolio as it may stand once working orders have filled, for checking one
 /// new order. Without it, orders submitted before any of them fills would each
 /// pass the limits alone and exceed them together.
 ///
-/// A working order is only counted where it adds risk; it may never fill, so it is
-/// never relied on to make room:
-///  - in the new order's symbol, orders on the same side are counted, opposite
-///    ones are not. A second sell of the same shares is thus seen as a new short.
-///  - in every other symbol, whichever side would leave the larger |position|.
-///    A working order that only reduces a position therefore changes nothing.
+/// A working order may never fill, so it is only counted where it adds risk and never
+/// relied on to make room. position() of the new order's symbol is the end of the
+/// symbol's range that the order pushes further out: orders on the same side are
+/// counted, opposite ones are not, so a second sell of the same shares is seen as a
+/// new short. (A new protective stop can only close, and is judged against the actual
+/// position.) projected_book() has the ranges of all other symbols.
 ///
-/// Cash, NAV and prices are the current ones. positions() is built on first use,
-/// so checks that look at one symbol only never pay for the whole book. Valid only
-/// while neither the portfolio nor the working orders change.
+/// Cash, NAV and prices are the current ones. Valid only while neither the portfolio
+/// nor the working orders change.
 class ProjectedPortfolio : public finkit::risk::IPortfolio {
 public:
-    ProjectedPortfolio(const Portfolio& actual, const BacktestExecutionEngine& execution,
-                       const map<string, finkit::risk::InstrumentRiskInfo>& instruments,
-                       const Order& order)
-        : actual_(actual), execution_(execution), instruments_(instruments), order_(order) {}
+    ProjectedPortfolio(const WorkingBook& working, const Order& order, bool protective)
+        : working_(working), actual_(working.portfolio()), order_(order), protective_(protective) {}
 
     [[nodiscard]] auto position(const string& symbol) const -> optional<Position> override {
-        Working working;
-        execution_.visit_open_orders(symbol, [&](const Order& open) { working.add(open); });
-        return project(symbol, working);
+        const SymbolExposure range = working_.exposure(symbol);
+        const Position* held = actual_.find_position(symbol);
+        Position projected;
+        if (held != nullptr) {
+            projected = *held;
+        }
+        projected.symbol = symbol;
+        projected.currency = range.currency;
+        projected.market_price = range.price.value_or(0.0);
+        if (symbol != order_.symbol) {
+            projected.quantity = larger_end(range);
+        } else if (!protective_) {
+            projected.quantity += order_.side == OrderSide::Buy ? range.buys : -range.sells;
+        }
+        // In a symbol never priced, only the order's own limit can cap what it pays; the
+        // highest one working caps what all of them do.
+        if (symbol == order_.symbol && actual_.last_price(symbol) == 0.0 &&
+            projected.market_price != 0.0) {
+            const bool capped = order_.side == OrderSide::Buy && order_.limit_price;
+            projected.market_price =
+                capped ? std::max(projected.market_price, std::abs(*order_.limit_price)) : 0.0;
+        }
+        return projected;
     }
 
+    /// For risk engines that look at positions only: the order's symbol as position()
+    /// has it, every other one at whichever end of its range is the larger |position|.
+    /// Built on first use.
     [[nodiscard]] auto positions() const -> const map<string, Position>& override {
         if (!positions_) {
-            map<string, Working> working_by_symbol;
-            execution_.visit_open_orders(
-                [&](const Order& open) { working_by_symbol[open.symbol].add(open); });
             positions_ = actual_.positions();
-            for (const auto& [symbol, working] : working_by_symbol) {
-                if (auto projected = project(symbol, working)) {
-                    positions_->insert_or_assign(symbol, *std::move(projected));
-                }
+            working_.projected().visit([&](const string& symbol, const SymbolExposure& range) {
+                Position& projected = (*positions_)[symbol];
+                projected.symbol = symbol;
+                projected.currency = range.currency;
+                projected.market_price = range.price.value_or(0.0);
+                projected.quantity = larger_end(range);
+            });
+            if (auto own = positions_->find(order_.symbol); own != positions_->end()) {
+                own->second = *position(order_.symbol);
             }
         }
         return *positions_;
+    }
+
+    [[nodiscard]] auto projected_book() const -> const ProjectedBook* override {
+        return &working_.projected();
     }
 
     [[nodiscard]] auto nav(const IFXRateProvider& fx) const -> double override {
@@ -174,61 +275,16 @@ public:
     }
 
 private:
-    /// Unfilled quantity of a symbol's working orders.
-    struct Working {
-        double buys{0.0};
-        double sells{0.0};
-        double limit_price{0.0}; // Highest limit; prices symbols never observed
-
-        void add(const Order& open) {
-            (open.side == OrderSide::Buy ? buys : sells) += open.quantity - open.filled_quantity;
-            limit_price = std::max(limit_price, open.limit_price.value_or(0.0));
-        }
-    };
-
-    [[nodiscard]] auto project(const string& symbol,
-                               const Working& working) const -> optional<Position> {
-        const Position* held = actual_.find_position(symbol);
-        const double current = held != nullptr ? held->quantity : 0.0;
-        double quantity = current;
-        if (symbol == order_.symbol) {
-            quantity += order_.side == OrderSide::Buy ? working.buys : -working.sells;
-        } else {
-            for (const double outcome : {current + working.buys, current - working.sells}) {
-                if (std::abs(outcome) > std::abs(quantity)) {
-                    quantity = outcome;
-                }
-            }
-        }
-        if (quantity == current) {
-            return held != nullptr ? optional{*held} : std::nullopt;
-        }
-
-        Position projected;
-        if (held != nullptr) {
-            projected = *held;
-        } else {
-            projected.symbol = symbol;
-            auto info = instruments_.find(symbol);
-            projected.currency =
-                info != instruments_.end() ? info->second.currency : actual_.base_currency();
-        }
-        projected.quantity = quantity;
-        if (!(projected.market_price > 0.0)) {
-            projected.market_price = actual_.last_price(symbol);
-        }
-        // The new order's own symbol is left unpriced here: the risk engine then
-        // values it at that order's limit.
-        if (!(projected.market_price > 0.0) && symbol != order_.symbol) {
-            projected.market_price = working.limit_price;
-        }
-        return projected;
+    [[nodiscard]] static auto larger_end(const SymbolExposure& range) -> double {
+        const double upper = range.position + range.buys;
+        const double lower = range.position - range.sells;
+        return std::abs(lower) > std::abs(upper) ? lower : upper;
     }
 
+    const WorkingBook& working_;
     const Portfolio& actual_;
-    const BacktestExecutionEngine& execution_;
-    const map<string, finkit::risk::InstrumentRiskInfo>& instruments_;
     const Order& order_;
+    bool protective_;
     mutable optional<map<string, Position>> positions_;
 };
 
@@ -245,11 +301,15 @@ export namespace finkit::backtest {
 /// drawdown tracking and strategy callbacks run, so none of them ever sees a
 /// half-updated book (e.g. one leg of a hedged pair repriced without the other).
 /// A symbol repeated at the same timestamp starts a new batch.
+///
+/// Non-finite market data stops at the edge: a NaN or infinite price neither marks a
+/// position nor fills an order, and an FX rate that is not positive and finite is
+/// replaced by the last one that was. Strategies still receive such bars.
 class BacktestEngine {
 public:
     explicit BacktestEngine(BacktestConfig config)
         : config_(std::move(config)), portfolio_(config_.base_currency),
-          fx_provider_(make_unique<StaticFXProvider>()),
+          fx_provider_(make_unique<LastValidFXProvider>(make_unique<StaticFXProvider>())),
           risk_engine_(make_unique<StandardRiskEngine>(config_.risk)),
           execution_engine_(
               BacktestExecutionConfig{.default_slippage_bps = config_.slippage_bps,
@@ -266,9 +326,16 @@ public:
         strategies_.push_back(std::move(strategy));
     }
 
-    void set_fx_provider(unique_ptr<IFXRateProvider> fx) { fx_provider_ = std::move(fx); }
+    void set_fx_provider(unique_ptr<IFXRateProvider> fx) {
+        fx_provider_ = make_unique<LastValidFXProvider>(std::move(fx));
+    }
 
     void set_risk_engine(unique_ptr<IRiskEngine> risk) { risk_engine_ = std::move(risk); }
+
+    /// How orders fill against bars (default: CloseFillModel).
+    void set_fill_model(unique_ptr<IFillModel> model) {
+        execution_engine_.set_fill_model(std::move(model));
+    }
 
     /// Run the backtest. Every run starts from the configured initial capital with
     /// an empty book; strategies are told to start over through on_start().
@@ -307,6 +374,11 @@ public:
                             .cancel_order = cancel_order_fn,
                             .get_open_orders = get_open_orders_fn};
 
+        // Read ahead to the first bar: on_start() orders are judged by the listing
+        // status at the time they first could trade.
+        data_feed_->reset();
+        pending_bar_ = next_bar_in_range();
+
         // Call strategy on_start
         for (auto& strategy : strategies_) {
             strategy->on_start(ctx);
@@ -331,7 +403,6 @@ public:
         vector<BarEvent> batch;
         vector<Fill> fills;
 
-        data_feed_->reset();
         while (next_batch(batch)) {
             const Timestamp now = last_bar_time_;
             ctx.current_time = now;
@@ -355,6 +426,7 @@ public:
                 // Before accrual, so overnight fees count toward the new day's loss.
                 risk_engine_->begin_trading_day(current_nav, now);
                 first_batch = false;
+                day_start_due = true;
             }
 
             // Account events that can move NAV without any tradeable bar.
@@ -364,7 +436,6 @@ public:
                 // day, so fees use each short's last-marked (previous-day) value.
                 account_event |= accrue_borrow_costs(prev_date, current_date);
                 prev_date = current_date;
-                day_start_due = true;
             }
 
             // Process delistings whose delist time engine time has now passed.
@@ -389,6 +460,7 @@ public:
 
             // Mark the whole batch, then match it against working orders.
             for (const auto& bar : batch) {
+                result_.non_finite_closes += std::isfinite(bar.close) ? 0 : 1;
                 portfolio_.mark_to_market(bar.symbol, bar.close, bar.timestamp);
             }
             for (const auto& bar : batch) {
@@ -407,8 +479,10 @@ public:
             }
 
             // Nothing below changes cash or positions, so this NAV holds for the
-            // rest of the batch.
-            current_nav = portfolio_.nav(*fx_provider_);
+            // rest of the batch. Unknown only while a currency has never had a rate.
+            if (const double nav = portfolio_.nav(*fx_provider_); std::isfinite(nav)) {
+                current_nav = nav;
+            }
 
             finish_liquidation_if_flat();
             monitor_risk(now, current_nav, ctx);
@@ -545,6 +619,8 @@ private:
         fund_portfolio();
         execution_engine_.reset();
         risk_engine_->reset();
+        fx_provider_->reset();
+        projected_book_ = {};
         liquidating_symbols_.clear();
         liquidation_active_ = false;
 
@@ -577,6 +653,24 @@ private:
         underwater_ = false;
     }
 
+    /// Next bar of the feed dated within the configured run, or nullopt at its end.
+    [[nodiscard]] auto next_bar_in_range() -> std::optional<BarEvent> {
+        while (data_feed_->has_more()) {
+            std::optional<BarEvent> bar = data_feed_->next();
+            if (!bar) {
+                break;
+            }
+            const int day = finkit::trading::utc_day_number(bar->timestamp);
+            if ((config_.start_date != ql::Date() && day < day_number(config_.start_date)) ||
+                (config_.end_date != ql::Date() && day > day_number(config_.end_date))) {
+                result_.out_of_range_bars_dropped++;
+                continue;
+            }
+            return bar;
+        }
+        return std::nullopt;
+    }
+
     /// Collect the next run of same-timestamp bars with distinct symbols. Returns
     /// false at end of feed. last_bar_time_ is the batch timestamp afterwards.
     [[nodiscard]] auto next_batch(vector<BarEvent>& batch) -> bool {
@@ -584,8 +678,8 @@ private:
         ++batch_id_;
         while (true) {
             std::optional<BarEvent> bar = std::exchange(pending_bar_, std::nullopt);
-            if (!bar && data_feed_->has_more()) {
-                bar = data_feed_->next();
+            if (!bar) {
+                bar = next_bar_in_range();
             }
             if (!bar) {
                 break;
@@ -642,6 +736,9 @@ private:
                 strategy->on_risk_action(action, ctx);
             }
             if (action.action != Action::Liquidate && action.action != Action::Halt) {
+                if (action.cancel_risk_increasing) {
+                    cancel_risk_increasing_orders();
+                }
                 continue;
             }
 
@@ -670,6 +767,37 @@ private:
             }
             for (const auto& order : action.generated_orders) {
                 submit_order(order);
+            }
+        }
+    }
+
+    /// Cut working orders down to what can only close the open positions. The exits of
+    /// a symbol claim its position oldest first, as they do after a protective stop has
+    /// filled; what finds none left is cancelled. Stops all share the position, so each
+    /// is only cut to its size, which makes it a protective one.
+    void cancel_risk_increasing_orders() {
+        std::unordered_map<string, double> unclaimed; // Signed position by symbol
+        for (const auto& open : execution_engine_.get_open_orders()) {
+            if (open.reduce_only || open.is_risk_liquidation) {
+                continue;
+            }
+            const Position* pos = portfolio_.find_position(open.symbol);
+            const double held = pos != nullptr ? pos->quantity : 0.0;
+            double& left = unclaimed.try_emplace(open.symbol, held).first->second;
+            const double sign = open.side == finkit::trading::OrderSide::Sell ? 1.0 : -1.0;
+            const bool stop = finkit::trading::is_stop_type(open.type);
+            const double unfilled = open.quantity - open.filled_quantity;
+            const double keep = std::min(unfilled, sign * (stop ? held : left));
+            if (keep <= 1e-10) {
+                (void)execution_engine_.cancel_order(open.id);
+                continue;
+            }
+            if (!stop) {
+                left -= sign * keep;
+            }
+            if (keep < unfilled) {
+                (void)execution_engine_.modify_order(open.id, open.filled_quantity + keep,
+                                                     std::nullopt);
             }
         }
     }
@@ -720,36 +848,38 @@ private:
     }
 
     auto submit_order(Order order) -> OrderId {
-        if (!(std::isfinite(order.quantity) && order.quantity > 0.0)) {
+        order.filled_quantity = 0.0; // may be a filled order reused as a template
+        if (order_error(order)) {
             result_.orders_rejected++;
             return OrderId{0};
         }
 
         // Universe gate: reject orders for symbols outside their listing window.
-        if (!symbol_active(order.symbol, last_bar_time_)) {
+        const bool started = last_bar_time_ != Timestamp::min();
+        if (!symbol_active(order.symbol,
+                           !started && pending_bar_ ? pending_bar_->timestamp : last_bar_time_)) {
             result_.orders_rejected++;
             order.status = finkit::trading::OrderStatus::Rejected;
             order.rejection_reason = "symbol not tradeable: outside listing window";
             return OrderId{0};
         }
 
+        const bool protective = execution_engine_.is_protective(order);
+        const detail::WorkingBook working(portfolio_, execution_engine_, *risk_engine_,
+                                          config_.risk.instrument_info, projected_book_);
+
         // Hard-to-borrow gate: reject sells that would create or increase a short.
-        // A forced liquidation only ever closes a long, so it needs no borrow.
-        if (order.side == finkit::trading::OrderSide::Sell && !order.is_risk_liquidation) {
+        // A forced liquidation or protective stop only ever closes a long, so it needs
+        // no borrow.
+        if (order.side == finkit::trading::OrderSide::Sell && !order.is_risk_liquidation &&
+            !protective) {
             auto it = config_.borrow.find(order.symbol);
             if (it != config_.borrow.end() && it->second.hard_to_borrow) {
-                const Position* pos = portfolio_.find_position(order.symbol);
-                double current_qty = pos != nullptr ? pos->quantity : 0.0;
                 // Account for outstanding working sells: without this, several
                 // sells submitted before any fills would each pass individually
                 // and together push the position short.
-                double pending_sells = 0.0;
-                execution_engine_.visit_open_orders(order.symbol, [&](const Order& open) {
-                    if (open.side == finkit::trading::OrderSide::Sell) {
-                        pending_sells += open.quantity - open.filled_quantity;
-                    }
-                });
-                if (current_qty - pending_sells - order.quantity < -1e-10) {
+                const auto range = working.exposure(order.symbol);
+                if (range.position - range.sells - order.quantity < -1e-10) {
                     // resulting qty would be short
                     result_.orders_rejected++;
                     order.status = finkit::trading::OrderStatus::Rejected;
@@ -761,8 +891,7 @@ private:
 
         // Pre-trade risk check, counting orders already working. A forced liquidation
         // is sized to the actual position and must be judged against exactly that.
-        const detail::ProjectedPortfolio projected(portfolio_, execution_engine_,
-                                                   config_.risk.instrument_info, order);
+        const detail::ProjectedPortfolio projected(working, order, protective);
         const finkit::risk::IPortfolio& book =
             order.is_risk_liquidation ? static_cast<const finkit::risk::IPortfolio&>(portfolio_)
                                       : projected;
@@ -973,10 +1102,16 @@ private:
         return charged;
     }
 
+    static constexpr int UNIX_EPOCH_SERIAL = 25569; // ql::Date serial of 1970-01-01
+
+    /// UTC day number of a calendar date (inverse of to_ql_date).
+    [[nodiscard]] static auto day_number(const ql::Date& date) -> int {
+        return static_cast<int>(date.serialNumber()) - UNIX_EPOCH_SERIAL;
+    }
+
     /// UTC calendar date of an engine timestamp. Consecutive bars mostly share a
     /// day, so the last conversion is cached.
     [[nodiscard]] auto to_ql_date(Timestamp ts) -> ql::Date {
-        constexpr int UNIX_EPOCH_SERIAL = 25569; // ql::Date serial of 1970-01-01
         const int day = finkit::trading::utc_day_number(ts);
         if (cached_day_ != day) {
             cached_date_ = ql::Date(static_cast<ql::Date::serial_type>(day + UNIX_EPOCH_SERIAL));
@@ -997,9 +1132,10 @@ private:
     Portfolio portfolio_;
     unique_ptr<IDataFeed> data_feed_;
     vector<unique_ptr<IStrategy>> strategies_;
-    unique_ptr<IFXRateProvider> fx_provider_;
+    unique_ptr<LastValidFXProvider> fx_provider_;
     unique_ptr<IRiskEngine> risk_engine_;
     BacktestExecutionEngine execution_engine_;
+    finkit::risk::ProjectedBook projected_book_; // Kept current by detail::WorkingBook
     BacktestResult result_;
     vector<double> daily_returns_;
 

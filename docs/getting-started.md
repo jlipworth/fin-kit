@@ -30,14 +30,11 @@ namespace ql = QuantLib;
 using namespace finkit::backtest;
 using namespace finkit::types;
 
-// Helper to create timestamps
-auto make_timestamp(int year, int month, int day) -> Timestamp {
-    std::tm tm{};
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    auto tp = std::chrono::system_clock::from_time_t(std::mktime(&tm));
-    return std::chrono::time_point_cast<std::chrono::nanoseconds>(tp);
+// Helper to create timestamps. The engine works in UTC, and so must this: with local
+// midnight, bars could fall on the day before and outside [start_date, end_date].
+auto make_timestamp(int year, unsigned month, unsigned day) -> Timestamp {
+    return std::chrono::sys_days{std::chrono::year{year} / std::chrono::month{month} /
+                                 std::chrono::day{day}};
 }
 
 int main() {
