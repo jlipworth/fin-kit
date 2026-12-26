@@ -173,6 +173,13 @@ and finite, a price that is not finite, a Limit/LOC/StopLimit without a limit pr
 Stop/StopLimit without a stop price), if its time in force is `GTD` or `OPG` (not
 supported), if its symbol is not listed, or if it would short a hard-to-borrow symbol.
 
+### Order of Execution Within a Bar
+
+A symbol's orders execute in the order in which a bar's prices occur: market orders first,
+then limit and stop orders, then `MOC` and `LOC`. Within each group, the oldest goes first.
+With `NextBarOpenFillModel`, a market exit therefore trades at the open even if an older stop
+triggers later in the bar.
+
 ### Protective Stops
 
 A resting `Stop` or `StopLimit` order on the opposite side of the open position and no
@@ -185,8 +192,8 @@ it was submitted with fills. A protective stop can only close:
   working orders on its side, but only where they no longer fit into the position. An
   exit that comes up for execution later on the same bar gives way at once. The rest are
   settled after the bar: exits claim the remaining position oldest first, and what finds
-  none left is cut. (A stop too large to be protective is cut to the position at most,
-  and then is protective.)
+  none left is cut. A stop too large to be protective is cut separately, by what the
+  other stop closed and never below the position. Once it fits, it is protective.
 - It lasts as long as the position. After a bar that leaves no position on its side it
   is cancelled, without a callback; a position that only touches zero within a bar keeps
   its stops. **Re-submit the stop when you re-enter on a later bar.** The same goes for
@@ -238,8 +245,9 @@ sector or currency exposure past its limit. Protective stops need no room in any
 them, as they only close.
 
 **Net exposure is different**, because closing orders are never blocked and closing one
-leg of a hedge widens it. The limit holds for every fill that opens or enlarges a
-position. Fills that close one can take net past the limit, by no more than the value
+leg of a hedge widens it. Each order is checked as if working orders that close a position do
+not fill, so the limit holds for every fill that opens or enlarges a position until one of
+them does. Fills that close one can take net past the limit, by no more than the value
 they close: closing longs towards net short, closing shorts towards net long. Suppose
 the book is long 90,000 and short 90,000 under a net limit of 20,000, and the stop on
 the long leg fills. Net is then -90,000, and up to -110,000 if orders accepted earlier

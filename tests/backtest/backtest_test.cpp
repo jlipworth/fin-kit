@@ -247,6 +247,20 @@ TEST(BacktestTest, BacktestEngineBuyAndHold) {
 // Strategy Tests
 // ============================================================================
 
+TEST(BacktestTest, BuyAndHoldWaitsForAUsablePrice) {
+    BacktestEngine engine(BacktestConfig{.start_date = ql::Date(2, ql::January, 2024),
+                                         .end_date = ql::Date(5, ql::January, 2024),
+                                         .initial_capital = 100000.0});
+    auto feed = std::make_unique<InMemoryDataFeed>();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    feed->add_bar(make_bar("SPY", 2024, 1, 2, nan, nan, nan, nan));
+    feed->add_bar(make_bar("SPY", 2024, 1, 3, 100.0, 100.0, 100.0, 100.0));
+    feed->add_bar(make_bar("SPY", 2024, 1, 4, 100.0, 100.0, 100.0, 100.0));
+    engine.set_data_feed(std::move(feed));
+    engine.add_strategy(std::make_unique<BuyAndHoldStrategy>("SPY", 1.0));
+    EXPECT_EQ(engine.run().total_trades, 1);
+}
+
 TEST(BacktestTest, BuyAndHoldStrategyIdentity) {
     BuyAndHoldStrategy strategy("AAPL", 0.5);
 

@@ -128,7 +128,8 @@ public:
         if (bar.symbol != symbol_)
             return;
 
-        if (first_bar_) {
+        // A bar without a usable close cannot size the position; wait for the next
+        if (first_bar_ && std::isfinite(bar.close) && bar.close > 0.0) {
             first_bar_ = false;
 
             // Calculate position size based on target weight

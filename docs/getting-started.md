@@ -86,11 +86,14 @@ int main() {
 ## Expected Output
 
 ```
-Total Return: 0.633%
-Final NAV: $100633.12
+Total Return: -0.0071085%
+Final NAV: $99992.9
 Total Trades: 1
-Sharpe Ratio: 1.42
+Sharpe Ratio: -11.225
 ```
+
+The order from the first bar fills at the second bar's close, so with only two bars the result is
+just the cost of the trade. Add more bars for a meaningful return and Sharpe ratio.
 
 ## Building and Running
 
