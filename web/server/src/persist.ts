@@ -141,7 +141,7 @@ function isPermanentError(err: unknown): boolean {
   return isDataError(err) || /^23[0-9A-Z]{3}$/.test(errorCode(err));
 }
 
-/** Milliseconds part of a Redis stream entry id ("<ms>-<seq>"). */
+/** Time of a Redis stream entry id ("<ms>-<seq>"). Invalid if out of range. */
 function idToDate(id: string): Date {
   return new Date(Number(id.split("-")[0]));
 }
@@ -267,6 +267,12 @@ export class StreamLog {
     const table = resolveTable(stream);
     if (!table) return SETTLED_UNSAVED;
 
+    const ts = idToDate(id);
+    if (Number.isNaN(ts.getTime())) {
+      console.error(`[persist] dropping ${stream} ${id}: the id is not a valid time`);
+      return SETTLED_UNSAVED;
+    }
+
     try {
       await this.ensureReady();
     } catch (err) {
@@ -283,7 +289,7 @@ export class StreamLog {
           FROM (
             VALUES (
               ${stream}::text, ${id}::text, ${table}::text,
-              ${sql.json(data)}::jsonb, ${idToDate(id)}::timestamptz
+              ${sql.json(data)}::jsonb, ${ts}::timestamptz
             )
           ) AS m (stream, entry_id, table_name, data, ts)
           WHERE NOT EXISTS (

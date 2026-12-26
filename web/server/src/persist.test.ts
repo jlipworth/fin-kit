@@ -138,6 +138,14 @@ describe("persistence", () => {
     expect(await log.persist("market:futures:TY", {}, "1-0")).toEqual(DROPPED);
   });
 
+  test("does not retry an id that is not a valid time", async () => {
+    const { log, state } = setup();
+    // In nanoseconds, by a publisher that sets ids itself: beyond the range of Date
+    const id = "1790000000000000000-0";
+    expect(await log.persist("market:futures:TY", {}, id)).toEqual(DROPPED);
+    expect(state.count("INSERT")).toBe(0);
+  });
+
   test("does not blame the message for a failed schema setup", async () => {
     const { state, log } = setup();
     // Two servers creating the table at once can hit a unique violation.
