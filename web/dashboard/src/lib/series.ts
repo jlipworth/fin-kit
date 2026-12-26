@@ -33,8 +33,9 @@ export function formatPrice(price: string): string | null {
 }
 
 /**
- * Merge history with the points already shown, into the strictly ascending order the chart requires. Where several points share a
- * second the latest wins, and live wins over history.
+ * Merge history with the points already shown, into the strictly ascending order the
+ * chart requires. Where several points share a second the latest wins, and live wins over
+ * history.
  */
 export function mergeSeries(history: PricePoint[], live: SeriesPoint[]): SeriesPoint[] {
   const byTime = new Map<number, number>();

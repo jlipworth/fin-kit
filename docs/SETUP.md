@@ -207,10 +207,11 @@ docker compose up -d                                         # Redis
 ```
 
 Install `web/server` first: the dashboard uses its types. The web server saves and serves history
-only if `TSDB_HOST` is set (see [TimescaleDB connection](#timescaledb-connection)). Bun reads
+only if `TSDB_HOST` (or `POSTGRES_HOST`) is set (see [TimescaleDB connection](#timescaledb-connection)). Bun reads
 `.env` from `web/server`, not from the repository root, so set `WEB_HOST`, `WEB_PORT`, `REDIS_*`
-and `TSDB_*` there or in the shell. The dashboard's development server expects the web server on
-port 3000.
+and `TSDB_*` there or in the shell. The dashboard's development server also takes `WEB_PORT` from
+there; if you set it in the shell, set it for both. The charts load up to 2,000 rows of history,
+so after a longer interruption only the most recent rows are filled in.
 
 ## Dependencies
 

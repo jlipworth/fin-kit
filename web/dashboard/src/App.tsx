@@ -11,7 +11,9 @@ const TREASURY_INSTRUMENTS = [
   { code: "US", label: "30Y T-Bond (US)" },
 ];
 
-const HISTORY_RETRY_MS = 30_000;
+/** Rows per request: about half an hour at one tick per second. */
+const HISTORY_LIMIT = 2_000;
+const HISTORY_REFRESH_MS = 30_000;
 
 const PATTERNS = ["market:futures:*", "heartbeat:*", "calc:*"];
 
@@ -27,20 +29,20 @@ function InstrumentPanel({ code, label, latest, connected }: InstrumentPanelProp
   // Seed the chart with recent history; the server answers PRECONDITION_FAILED
   // when TimescaleDB is not configured, in which case the chart is live-only.
   const historyQuery = trpc.history.byStream.useQuery(
-    { stream, limit: 500 },
+    { stream, limit: HISTORY_LIMIT },
     {
       retry: false,
       refetchOnWindowFocus: false,
       staleTime: Infinity,
-      // Pick up history once an outage ends, but do not ask again if it is disabled.
+      // Keep asking, unless history is disabled: after an outage the server can take a
+      // while to save its backlog, and ticks it catches up on are not all sent here.
       refetchInterval: ({ state }) =>
-        state.status === "error" && state.error?.data?.code !== "PRECONDITION_FAILED"
-          ? HISTORY_RETRY_MS
-          : false,
+        state.error?.data?.code === "PRECONDITION_FAILED" ? false : HISTORY_REFRESH_MS,
     },
   );
 
-  // Messages sent while disconnected never reach this page; read them from history.
+  // Messages sent while disconnected never reach this page; read them from history now
+  // rather than at the next refresh.
   const { refetch } = historyQuery;
   const hasConnected = useRef(false);
   useEffect(() => {
