@@ -15,7 +15,6 @@ module;
 #include <ql/quantlib.hpp>
 #include <string>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 export module finkit.backtest:types;
@@ -161,6 +160,8 @@ struct BacktestResult {
     int out_of_range_bars_dropped{0};    // Bars outside [start_date, end_date]
     int out_of_order_bars_dropped{0};    // Bars rejected by the look-ahead guard
     int inactive_symbol_bars_dropped{0}; // Bars dropped outside a symbol's listing window
+    int non_finite_closes{0};            // Bars whose close was NaN or infinite; the last
+                                         // finite one stayed in force
     vector<DelistingEvent> delisting_events;
     double borrow_cost_paid{0.0}; // Total short-borrow fees debited, in base currency
 
@@ -217,8 +218,8 @@ public:
     }
 
     [[nodiscard]] auto last_price(const string& symbol) const -> double override {
-        auto it = last_prices_.find(symbol);
-        return it != last_prices_.end() ? it->second : 0.0;
+        auto it = quotes_.find(symbol);
+        return it != quotes_.end() ? it->second.price.value_or(0.0) : 0.0;
     }
 
     /// Record an observed price; ignored unless finite. Prices of symbols not held
@@ -227,8 +228,9 @@ public:
         if (!std::isfinite(price)) {
             return;
         }
-        last_prices_[symbol] = price;
-        changed_.add(symbol);
+        Quote& quote = quotes_[symbol];
+        quote.price = price;
+        report_change(symbol, quote);
         if (auto it = positions_.find(symbol); it != positions_.end()) {
             Position& pos = it->second;
             const double old_value = market_value(pos);
@@ -299,9 +301,9 @@ public:
             pos.avg_cost = 0.0;
         }
 
-        auto mark = last_prices_.find(fill.symbol);
-        pos.market_price = mark != last_prices_.end() ? mark->second : fill.price;
-        changed_.add(fill.symbol);
+        Quote& quote = quotes_[fill.symbol];
+        pos.market_price = quote.price.value_or(fill.price);
+        report_change(fill.symbol, quote);
         pos.last_updated = fill.fill_time;
         pos.commissions_paid += fill.commission;
 
@@ -367,10 +369,29 @@ public:
 
     /// Visit each symbol whose position or price changed since the last call.
     template <typename Visitor> void drain_changed_symbols(Visitor&& visit) {
-        changed_.drain(std::forward<Visitor>(visit));
+        for (const auto& symbol : changed_) {
+            quotes_.at(symbol).change_reported = false;
+            visit(symbol);
+        }
+        changed_.clear();
     }
 
 private:
+    struct Quote {
+        optional<double> price; // Last finite mark (nullopt = traded but never marked)
+        bool change_reported{false};
+    };
+
+    /// Queue a symbol for drain_changed_symbols(), once. The flag sits next to the
+    /// price because this runs for every bar, and a run without portfolio limits
+    /// never drains.
+    void report_change(const string& symbol, Quote& quote) {
+        if (!quote.change_reported) {
+            quote.change_reported = true;
+            changed_.push_back(symbol);
+        }
+    }
+
     /// Updates between exact re-summations of a currency's market value. Bounds
     /// accumulated floating-point drift at negligible amortized cost.
     static constexpr int RESUM_INTERVAL = 4096;
@@ -400,11 +421,11 @@ private:
     Currency base_currency_;
     map<Currency, double> cash_;
     map<string, Position> positions_;
-    std::unordered_map<string, double> last_prices_; // Last finite mark per symbol
+    std::unordered_map<string, Quote> quotes_;
+    vector<string> changed_; // Symbols whose quote has change_reported set
     std::array<double, finkit::risk::CURRENCY_COUNT> market_values_{}; // By position currency
     std::array<int, finkit::risk::CURRENCY_COUNT> updates_{};          // Since last re-sum
     double high_water_mark_{0.0};
-    finkit::trading::ChangedSymbols changed_;
 };
 
 // ============================================================================

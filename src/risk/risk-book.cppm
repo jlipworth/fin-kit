@@ -25,25 +25,18 @@ export namespace finkit::risk {
 /// One symbol: its position, and what its working orders could make of it.
 ///
 /// Ordinary orders may fill in any combination, so the position can end anywhere in
-/// [position - sells, position + buys]. Protective stops close at most the open
-/// position and take what they close off the other exits (see
-/// trading::BacktestExecutionEngine), so they extend the range only as far as flat.
+/// [position - sells, position + buys]. Protective stops are not part of this: they
+/// only ever close, and what they close is taken off other exits that no longer fit
+/// (see trading::BacktestExecutionEngine), so they never move an end beyond flat.
 struct SymbolExposure {
     double position{0.0};   // Signed
-    double buys{0.0};       // Unfilled quantity of ordinary working buys
-    double sells{0.0};      // Unfilled quantity of ordinary working sells
-    double protective{0.0}; // Unfilled quantity of protective stops
+    double buys{0.0};       // Unfilled quantity of working buys but protective stops
+    double sells{0.0};      // Unfilled quantity of working sells but protective stops
     optional<double> price; // Value of one unit in `currency`, >= 0 (nullopt = unknown)
     Currency currency{Currency::USD};
 
-    [[nodiscard]] auto upper() const -> double {
-        const double top = position + buys;
-        return top < 0.0 ? std::min(top + protective, 0.0) : top;
-    }
-    [[nodiscard]] auto lower() const -> double {
-        const double bottom = position - sells;
-        return bottom > 0.0 ? std::max(bottom - protective, 0.0) : bottom;
-    }
+    [[nodiscard]] auto upper() const -> double { return position + buys; }
+    [[nodiscard]] auto lower() const -> double { return position - sells; }
     [[nodiscard]] auto is_flat() const -> bool {
         return position == 0.0 && buys == 0.0 && sells == 0.0;
     }
@@ -72,8 +65,13 @@ struct BookTotals {
         const double upper = symbol.upper() * price;
         const double lower = symbol.lower() * price;
         totals.gross = std::max(std::abs(upper), std::abs(lower));
-        totals.net_upper = upper;
-        totals.net_lower = lower;
+        // Closing orders are always allowed, so the net limit cannot rule out what they
+        // do to a hedged book. An end that merely closes the position (or part of it)
+        // therefore counts at its current size: else a hedge with resting exits would
+        // use up the limit without the limit preventing anything.
+        const double current = symbol.position * price;
+        totals.net_upper = current < 0.0 && upper <= 0.0 ? current : upper;
+        totals.net_lower = current > 0.0 && lower >= 0.0 ? current : lower;
         totals.long_exposure = std::max(upper, 0.0);
         totals.short_exposure = std::max(-lower, 0.0);
         return totals;

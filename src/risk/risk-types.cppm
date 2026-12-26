@@ -104,8 +104,9 @@ struct PositionLimits {
 ///
 /// Working orders may or may not fill, so every measure is taken at the worst
 /// outcome over them (see ProjectedBook): no combination of fills of accepted orders
-/// takes the book past a limit, except by closing positions. Any other order is
-/// rejected when, once filled, it could leave
+/// takes the book past a limit. The exception is net exposure, which fills that close
+/// a position can take past its limit by up to the value they close. Any other order
+/// is rejected when, once filled, it could leave
 ///  - gross exposure or leverage above its limit;
 ///  - net exposure past its limit on the side the order trades towards (a buy:
 ///    net long; a sell: net short). Moving net back from the other side is allowed;

@@ -255,13 +255,19 @@ struct BacktestExecutionConfig {
 /// Protective stops. A resting Stop or StopLimit order on the opposite side of the
 /// open position and no larger than it is a protective stop (Order::reduce_only),
 /// from submission or from the fill that opened the position:
-///  - it closes at most the position that is open when it trades, and is cancelled
-///    once that position is closed or reversed;
-///  - it shares the position with every other exit: the quantity it closes is taken
-///    off the other working orders on its side, oldest first.
+///  - It closes at most the position that is open when it trades. If there is none, it
+///    neither fills nor arms.
+///  - It shares the position with the other exits (all other working orders on its
+///    side). What it closed is taken off them, but only where they no longer fit: from
+///    an exit that comes up for execution later on the same bar at once, from the rest
+///    after the bar, when they claim the remaining position oldest first. (A stop that
+///    was too large to be protective is cut to the position at most.)
+///  - It lasts as long as the position: after a bar that leaves none on its side it is
+///    cancelled. A position that touches zero within a bar keeps its stops.
 /// So neither an exit placed next to its stop nor a stop and take-profit pair can
 /// ever open the opposite position. A stop larger than the position (stop and
-/// reverse) is an ordinary order, as is any order that is not a stop.
+/// reverse) is an ordinary order, as is any order that is not a stop. Positions are
+/// per symbol: orders of different strategies are not told apart.
 class BacktestExecutionEngine : public IExecutionEngine {
 public:
     explicit BacktestExecutionEngine(BacktestExecutionConfig config = {})
@@ -442,12 +448,17 @@ public:
         auto& bucket = bucket_it->second;
         const int bar_date = utc_day_number(bar.timestamp);
         bool any_changed = false;
+        double held = position(bar.symbol);
+        // What protective stops closed on this bar and no other exit has given up yet.
+        double stopped_buys = 0.0;
+        double stopped_sells = 0.0;
+        auto stopped = [&](OrderSide side) -> double& {
+            return side == OrderSide::Buy ? stopped_buys : stopped_sells;
+        };
 
         for (const auto& id : bucket) {
             Order& order = orders_[id.id - 1];
-            if (!is_live(order)) {
-                continue; // closed by another order's fill on this very bar
-            }
+            const double room = closable(order.side, held);
 
             // Day orders live for the bars of ONE calendar date — the first
             // date on which they are eligible to trade (for daily-bar feeds,
@@ -457,13 +468,15 @@ public:
                 order.day_order_date = bar_date;
             }
 
-            auto fill_opt = fill_model_->simulate_fill(order, bar, config_.default_slippage_bps,
-                                                       std::max(config_.half_spread_bps, 0.0));
-
-            // Latch only after the model has run: it prices a trigger on this bar
-            // differently from one on an earlier bar.
-            if (is_stop_type(order.type) && stop_triggered(order, bar)) {
-                order.stop_triggered = true;
+            optional<Fill> fill_opt;
+            if (!order.reduce_only || room > 0.0) {
+                fill_opt = fill_model_->simulate_fill(order, bar, config_.default_slippage_bps,
+                                                      std::max(config_.half_spread_bps, 0.0));
+                // Latch only after the model has run: it prices a trigger on this bar
+                // differently from one on an earlier bar.
+                if (is_stop_type(order.type) && stop_triggered(order, bar)) {
+                    order.stop_triggered = true;
+                }
             }
 
             // Whatever the model, a price that is not a number is not an execution.
@@ -472,11 +485,21 @@ public:
                 fill_opt = std::nullopt;
             }
 
-            // A protective stop is cut to the position it finds.
             if (fill_opt && order.reduce_only) {
-                const double open = std::abs(position(order.symbol));
-                order.quantity = std::min(order.quantity, order.filled_quantity + open);
-                fill_opt->quantity = std::min(fill_opt->quantity, open);
+                // Closing everything there is completes a protective stop.
+                if (fill_opt->quantity >= room) {
+                    fill_opt->quantity = room;
+                    order.quantity = order.filled_quantity + room;
+                }
+            } else if (fill_opt) {
+                // An exit does not close again what a stop just closed.
+                double& closed = stopped(order.side);
+                if (const double cut = std::min(closed, fill_opt->quantity - room); cut > 1e-10) {
+                    closed -= cut;
+                    fill_opt->quantity -= cut;
+                    give_up(order, cut);
+                    any_changed = true;
+                }
             }
 
             // Fill-or-Kill is all-or-none: discard a fill that would not
@@ -510,11 +533,11 @@ public:
                 pending_fills_.push_back(fill);
 
                 any_changed = true;
-                apply_to_position(fill);
+                held = apply_to_position(fill);
                 if (order.reduce_only) {
-                    take_off_other_exits(bucket, order.side, fill.quantity);
+                    stopped(order.side) += fill.quantity;
                 }
-                update_protective_stops(bucket, position(order.symbol));
+                adopt_protective_stops(bucket, held);
             }
 
             // Immediate-or-Cancel / Fill-or-Kill: whatever is left after the
@@ -526,8 +549,11 @@ public:
             }
         }
 
-        // Single stable pass: survivors keep their FIFO priority.
         if (any_changed) {
+            adopt_protective_stops(bucket, held);
+            settle_exits(bucket, OrderSide::Buy, held, stopped_buys);
+            settle_exits(bucket, OrderSide::Sell, held, stopped_sells);
+            // Single stable pass: survivors keep their FIFO priority.
             std::erase_if(bucket, [this](OrderId id) { return !is_live(orders_[id.id - 1]); });
             changed_.add(bar.symbol);
         }
@@ -554,56 +580,86 @@ private:
         return order.status == OrderStatus::Working || order.status == OrderStatus::PartialFill;
     }
 
-    /// Whether the order's unfilled part lies within an opposite `position`.
-    [[nodiscard]] static auto fits_opposite(const Order& order, double position) -> bool {
-        const double closable = order.side == OrderSide::Sell ? position : -position;
-        return closable > 1e-10 && order.quantity - order.filled_quantity <= closable + 1e-10;
+    /// How much of `position` an order on `side` can close.
+    [[nodiscard]] static auto closable(OrderSide side, double position) -> double {
+        return std::max(side == OrderSide::Sell ? position : -position, 0.0);
     }
 
-    void apply_to_position(const Fill& fill) {
+    /// Whether the order's unfilled part lies within an opposite `position`.
+    [[nodiscard]] static auto fits_opposite(const Order& order, double position) -> bool {
+        const double room = closable(order.side, position);
+        return room > 1e-10 && order.quantity - order.filled_quantity <= room + 1e-10;
+    }
+
+    /// Returns the new position.
+    auto apply_to_position(const Fill& fill) -> double {
         double& position = positions_[fill.symbol];
         position += fill.side == OrderSide::Buy ? fill.quantity : -fill.quantity;
         if (std::abs(position) < 1e-10) {
             position = 0.0;
         }
+        return position;
     }
 
-    /// Re-evaluate which stops of a symbol are protective after a fill left it at
-    /// `position`: stops whose position is gone are cancelled, resting ones that
-    /// now have a position to protect become protective.
-    void update_protective_stops(const vector<OrderId>& bucket, double position) {
+    /// Make every working stop that fits an opposite `position` a protective one.
+    void adopt_protective_stops(const vector<OrderId>& bucket, double position) {
         for (const auto& id : bucket) {
             Order& order = orders_[id.id - 1];
-            if (!is_live(order) || !is_stop_type(order.type)) {
-                continue;
-            }
-            const double closable = order.side == OrderSide::Sell ? position : -position;
-            if (order.reduce_only && closable <= 1e-10) {
-                order.status = OrderStatus::Cancelled;
-                order.rejection_reason = "Protected position closed";
-            } else if (!order.reduce_only) {
+            if (is_live(order) && !order.reduce_only && is_stop_type(order.type)) {
                 order.reduce_only = fits_opposite(order, position);
             }
         }
     }
 
-    /// A protective stop closed `quantity` that other exits may have been meant to
-    /// close too: take it off the ordinary working orders on `side`.
-    void take_off_other_exits(const vector<OrderId>& bucket, OrderSide side, double quantity) {
+    /// Reduce an exit by quantity that a protective stop has closed in its place.
+    static void give_up(Order& order, double quantity) {
+        order.quantity -= quantity;
+        if (order.quantity <= order.filled_quantity + 1e-10) {
+            order.status = OrderStatus::Cancelled;
+            order.rejection_reason = "Position closed by protective stop";
+        }
+    }
+
+    /// Settle the working orders on `side` once a bar's fills are in and have left
+    /// `position`. Protective stops without a position end. If any filled, for a
+    /// quantity `stopped`, the other orders give up as much of it as they exceed the
+    /// position by: first stops larger than the position, down to its size at most,
+    /// which makes them protective; then the other exits, newest first.
+    void settle_exits(const vector<OrderId>& bucket, OrderSide side, double position,
+                      double stopped) {
+        const double room = closable(side, position);
+        double excess = -room;
         for (const auto& id : bucket) {
             Order& order = orders_[id.id - 1];
-            if (quantity <= 1e-10) {
-                return;
-            }
-            if (!is_live(order) || order.side != side || order.reduce_only) {
+            if (!is_live(order) || order.side != side) {
                 continue;
             }
-            const double cut = std::min(quantity, order.quantity - order.filled_quantity);
-            quantity -= cut;
-            order.quantity -= cut;
-            if (order.quantity <= order.filled_quantity + 1e-10) {
+            if (!order.reduce_only) {
+                excess += order.quantity - order.filled_quantity;
+            } else if (room <= 0.0) {
                 order.status = OrderStatus::Cancelled;
-                order.rejection_reason = "Position closed by protective stop";
+                order.rejection_reason = "Protected position closed";
+            }
+        }
+        for (const bool stops : {true, false}) {
+            for (auto it = bucket.rbegin(); it != bucket.rend(); ++it) {
+                Order& order = orders_[it->id - 1];
+                if (std::min(stopped, excess) <= 1e-10) {
+                    return;
+                }
+                if (!is_live(order) || order.side != side || order.reduce_only ||
+                    is_stop_type(order.type) != stops) {
+                    continue;
+                }
+                const double unfilled = order.quantity - order.filled_quantity;
+                const double cut = std::min({stopped, excess, stops ? unfilled - room : unfilled});
+                give_up(order, cut);
+                stopped -= cut;
+                excess -= cut;
+                if (stops && fits_opposite(order, position)) {
+                    order.reduce_only = true;
+                    excess -= unfilled - cut; // shares the position instead of claiming it
+                }
             }
         }
     }

@@ -259,7 +259,7 @@ std::cout << "Forced Liquidations: " << result.forced_liquidations << "\n";
 
 For multi-currency backtests with dynamic rates. The engine does not tell the provider
 the time; call `set_time()` yourself, e.g. from your strategy's `on_bar()`. Where a rate
-is missing, return NaN: the engine then keeps using the last valid one.
+is missing, return NaN: the engine then keeps using the last valid one it asked for.
 
 ```cpp
 class HistoricalFXProvider : public IFXRateProvider {

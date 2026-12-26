@@ -88,8 +88,10 @@ private:
 };
 
 /// Keeps a run going through gaps in another provider's data: a rate that is not
-/// positive and finite is replaced by the last one of that pair that was. Until there
-/// has been one, conversions are NaN, which risk checks treat as unknown.
+/// positive and finite is replaced by the last valid one this object was asked for.
+/// Rates are not watched in between, so that one may be older than the provider's own
+/// last valid rate. A pair never asked for before its gap converts to NaN, which risk
+/// checks treat as unknown.
 class LastValidFXProvider : public IFXRateProvider {
 public:
     explicit LastValidFXProvider(unique_ptr<IFXRateProvider> source) : source_(std::move(source)) {

@@ -146,10 +146,10 @@ public:
         double highest_limit = 0.0;
         bool capped = true; // every order is a buy with a limit price
         execution_.visit_open_orders(symbol, [&](const Order& open) {
-            const double unfilled = open.quantity - open.filled_quantity;
-            (open.reduce_only              ? result.protective
-             : open.side == OrderSide::Buy ? result.buys
-                                           : result.sells) += unfilled;
+            if (!open.reduce_only) {
+                (open.side == OrderSide::Buy ? result.buys : result.sells) +=
+                    open.quantity - open.filled_quantity;
+            }
             capped = capped && open.side == OrderSide::Buy && open.limit_price.has_value();
             highest_limit = std::max(highest_limit, std::abs(open.limit_price.value_or(0.0)));
         });
@@ -460,6 +460,7 @@ public:
 
             // Mark the whole batch, then match it against working orders.
             for (const auto& bar : batch) {
+                result_.non_finite_closes += std::isfinite(bar.close) ? 0 : 1;
                 portfolio_.mark_to_market(bar.symbol, bar.close, bar.timestamp);
             }
             for (const auto& bar : batch) {
@@ -770,9 +771,10 @@ private:
         }
     }
 
-    /// Cancel every working order that the open positions do not account for. In each
-    /// symbol the oldest orders on the closing side are kept as long as they fit into
-    /// the position together, and so are protective stops, which only ever close.
+    /// Cut working orders down to what can only close the open positions. The exits of
+    /// a symbol claim its position oldest first, as they do after a protective stop has
+    /// filled; what finds none left is cancelled. Stops all share the position, so each
+    /// is only cut to its size, which makes it a protective one.
     void cancel_risk_increasing_orders() {
         std::unordered_map<string, double> unclaimed; // Signed position by symbol
         for (const auto& open : execution_engine_.get_open_orders()) {
@@ -780,14 +782,22 @@ private:
                 continue;
             }
             const Position* pos = portfolio_.find_position(open.symbol);
-            double& left = unclaimed.try_emplace(open.symbol, pos != nullptr ? pos->quantity : 0.0)
-                               .first->second;
+            const double held = pos != nullptr ? pos->quantity : 0.0;
+            double& left = unclaimed.try_emplace(open.symbol, held).first->second;
+            const double sign = open.side == finkit::trading::OrderSide::Sell ? 1.0 : -1.0;
+            const bool stop = finkit::trading::is_stop_type(open.type);
             const double unfilled = open.quantity - open.filled_quantity;
-            const bool buy = open.side == finkit::trading::OrderSide::Buy;
-            if ((buy ? -left : left) >= unfilled - 1e-10) {
-                left += buy ? unfilled : -unfilled;
-            } else {
+            const double keep = std::min(unfilled, sign * (stop ? held : left));
+            if (keep <= 1e-10) {
                 (void)execution_engine_.cancel_order(open.id);
+                continue;
+            }
+            if (!stop) {
+                left -= sign * keep;
+            }
+            if (keep < unfilled) {
+                (void)execution_engine_.modify_order(open.id, open.filled_quantity + keep,
+                                                     std::nullopt);
             }
         }
     }

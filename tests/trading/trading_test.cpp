@@ -1301,20 +1301,143 @@ TEST(TradingTest, StopSubmittedWithItsEntryBecomesProtectiveOnTheFill) {
     EXPECT_TRUE(eng.get_order(stop)->reduce_only);
 }
 
-TEST(TradingTest, ProtectiveStopTakesItsFillOffOtherExitsOldestFirst) {
+// After a protective stop has filled, the other exits claim what is left of the
+// position in the order they were submitted; only what finds none is cut.
+TEST(TradingTest, ExitsClaimWhatAStopLeavesOldestFirst) {
     auto eng = engine_holding_100();
     const OrderId stop = eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 60.0, 90.0));
     const OrderId first =
-        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 50.0, 120.0));
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 30.0, 120.0));
     const OrderId second =
-        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 50.0, 130.0));
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 30.0, 130.0));
+    const OrderId third =
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 40.0, 140.0));
     const OrderId entry = eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Buy, 50.0, 80.0));
     eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 85, 95));
     EXPECT_EQ(eng.get_order(stop)->status, OrderStatus::Filled);
-    EXPECT_EQ(eng.get_order(first)->status, OrderStatus::Cancelled);
-    EXPECT_DOUBLE_EQ(eng.get_order(second)->quantity, 40.0);
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 40.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(first)->quantity, 30.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(second)->quantity, 10.0);
+    EXPECT_EQ(eng.get_order(third)->status, OrderStatus::Cancelled);
     EXPECT_DOUBLE_EQ(eng.get_order(entry)->quantity, 50.0);
-    EXPECT_DOUBLE_EQ(eng.position("SPY"), 40.0); // exactly what `second` may still close
+}
+
+TEST(TradingTest, PartialStopKeepsATargetThatStillFits) {
+    auto eng = engine_holding_100();
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 95.0));
+    const OrderId lower = eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 85.0));
+    const OrderId target =
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 50.0, 110.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 94, 94, 94, 94));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 50.0);
+    EXPECT_EQ(eng.get_order(target)->status, OrderStatus::Working);
+    EXPECT_DOUBLE_EQ(eng.get_order(target)->quantity, 50.0);
+    EXPECT_EQ(eng.get_order(lower)->status, OrderStatus::Working);
+    eng.on_bar(make_bar("SPY", 2024, 1, 4, 112, 112, 112, 112));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+    EXPECT_TRUE(eng.get_open_orders().empty());
+}
+
+// A stop too large to be protective shares the position once it is cut to it, so it
+// must not push out an exit that still fits.
+TEST(TradingTest, OversizedStopIsCutBeforeTheExitsNextToIt) {
+    auto eng = engine_holding_100();
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 60.0, 95.0));
+    const OrderId large =
+        eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 130.0, 80.0));
+    const OrderId target =
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 20.0, 120.0));
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Buy, 50.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 94, 94, 94, 94));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 90.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(large)->quantity, 90.0);
+    EXPECT_TRUE(eng.get_order(large)->reduce_only);
+    EXPECT_EQ(eng.get_order(target)->status, OrderStatus::Working);
+    EXPECT_DOUBLE_EQ(eng.get_order(target)->quantity, 20.0);
+}
+
+// An exit executable on the same bar as the stop gives way only where they overlap.
+TEST(TradingTest, StopAndMarketExitOnOneBar) {
+    struct Case {
+        double stop, exit, left;
+    };
+    for (const auto& [stop, exit, left] : {Case{50, 50, 0}, Case{50, 30, 20}, Case{100, 100, 0},
+                                           Case{60, 100, 0}, Case{100, 150, -50}}) {
+        for (const bool stop_first : {true, false}) {
+            auto eng = engine_holding_100();
+            const auto stop_order = gtc_order(OrderType::Stop, OrderSide::Sell, stop, 95.0);
+            const auto exit_order = gtc_order(OrderType::Market, OrderSide::Sell, exit);
+            (void)eng.submit_order(stop_first ? stop_order : exit_order);
+            (void)eng.submit_order(stop_first ? exit_order : stop_order);
+            eng.on_bar(make_bar("SPY", 2024, 1, 3, 94, 94, 94, 94));
+            EXPECT_DOUBLE_EQ(eng.position("SPY"), left) << stop << "/" << exit << stop_first;
+            EXPECT_TRUE(eng.get_open_orders().empty()) << stop << "/" << exit << stop_first;
+        }
+    }
+}
+
+// A target resting next to both is judged once the bar is over.
+TEST(TradingTest, ExitThatFillsOnTheStopsBarIsNotCutForARestingTarget) {
+    auto eng = engine_holding_100();
+    const OrderId target =
+        eng.submit_order(gtc_order(OrderType::Limit, OrderSide::Sell, 50.0, 110.0));
+    (void)eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 50.0, 95.0));
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Sell, 50.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 94, 94, 94, 94));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+    EXPECT_EQ(eng.get_order(target)->status, OrderStatus::Cancelled);
+}
+
+TEST(TradingTest, StopSurvivesAPositionThatOnlyTouchesZero) {
+    auto eng = engine_holding_100();
+    const OrderId stop = eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 90.0));
+    // Through zero and out on the other side, then back.
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Sell, 150.0));
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Buy, 150.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 100, 100));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 100.0);
+    EXPECT_EQ(eng.get_order(stop)->status, OrderStatus::Working);
+    eng.on_bar(make_bar("SPY", 2024, 1, 4, 89, 89, 89, 89));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+}
+
+TEST(TradingTest, StopThatFindsNoPositionNeitherFillsNorArms) {
+    auto eng = engine_holding_100();
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Sell, 100.0));
+    const OrderId stop = eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 90.0));
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Buy, 100.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 85, 100)); // touched while flat
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 100.0);
+    eng.on_bar(make_bar("SPY", 2024, 1, 4, 100, 100, 100, 100));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 100.0); // guards the new position from scratch
+    EXPECT_FALSE(eng.get_order(stop)->stop_triggered);
+    EXPECT_DOUBLE_EQ(eng.get_order(stop)->quantity, 100.0);
+    eng.on_bar(make_bar("SPY", 2024, 1, 5, 89, 89, 89, 89));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 0.0);
+}
+
+TEST(TradingTest, StopEndsWithItsPosition) {
+    for (const double exit : {100.0, 130.0}) {
+        auto eng = engine_holding_100();
+        const OrderId stop =
+            eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 90.0));
+        (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Sell, exit));
+        eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 100, 100));
+        EXPECT_EQ(eng.get_order(stop)->status, OrderStatus::Cancelled) << exit;
+    }
+}
+
+// A partly filled stop goes on covering whatever the position grows back to.
+TEST(TradingTest, PartialFillDoesNotShrinkAStopsCover) {
+    auto eng = engine_holding_100();
+    const OrderId stop = eng.submit_order(gtc_order(OrderType::Stop, OrderSide::Sell, 100.0, 90.0));
+    (void)eng.submit_order(gtc_order(OrderType::Market, OrderSide::Sell, 60.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 3, 100, 100, 100, 100));
+    eng.set_fill_model(std::make_unique<ChunkFillModel>(10.0));
+    eng.on_bar(make_bar("SPY", 2024, 1, 4, 89, 89, 89, 89));
+    EXPECT_DOUBLE_EQ(eng.position("SPY"), 30.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(stop)->quantity, 100.0);
+    EXPECT_DOUBLE_EQ(eng.get_order(stop)->filled_quantity, 10.0);
 }
 
 TEST(TradingTest, EnlargedStopIsNoLongerProtective) {

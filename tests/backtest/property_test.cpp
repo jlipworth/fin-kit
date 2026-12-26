@@ -21,6 +21,7 @@
 #include <optional>
 #include <ql/quantlib.hpp>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -758,22 +759,33 @@ TEST(PropertyTest, NoSubsetOfFillsBreachesAPortfolioLimit) {
         const auto& orders = strategy->accepted;
         for (uint32_t subset = 0; subset < (1u << orders.size()); ++subset) {
             auto book = strategy->held;
-            // Closing is always allowed, even where it widens net exposure.
-            bool closes = false;
             for (size_t i = 0; i < orders.size(); ++i) {
                 if ((subset >> i & 1u) != 0) {
-                    const double qty =
+                    book[orders[i].symbol] +=
                         orders[i].side == OrderSide::Buy ? orders[i].quantity : -orders[i].quantity;
-                    closes = closes || strategy->held[orders[i].symbol] * qty < 0.0;
-                    book[orders[i].symbol] += qty;
                 }
             }
             Exposures exposures;
+            // Closing is always allowed. It can take net past its limit, away from the
+            // side that was closed and by no more than the value closed.
+            double longs_closed = 0.0;
+            double shorts_closed = 0.0;
             for (const auto& [symbol, quantity] : book) {
                 exposures.add(quantity);
+                const double before = strategy->held[symbol];
+                longs_closed +=
+                    100.0 * std::max(std::max(before, 0.0) - std::max(quantity, 0.0), 0.0);
+                shorts_closed +=
+                    100.0 * std::max(std::max(-before, 0.0) - std::max(-quantity, 0.0), 0.0);
             }
-            ASSERT_EQ(exposures.breach(limits, !closes), "")
+            ASSERT_EQ(exposures.breach(limits, /*check_net=*/false), "")
                 << "iteration " << it << " (seed=" << seed << ") subset " << subset;
+            if (limits.max_net_exposure > 0.0) {
+                ASSERT_LE(exposures.net, limits.max_net_exposure + shorts_closed + 1e-6)
+                    << "iteration " << it << " (seed=" << seed << ") subset " << subset;
+                ASSERT_GE(exposures.net, -limits.max_net_exposure - longs_closed - 1e-6)
+                    << "iteration " << it << " (seed=" << seed << ") subset " << subset;
+            }
         }
     }
 }
@@ -781,6 +793,36 @@ TEST(PropertyTest, NoSubsetOfFillsBreachesAPortfolioLimit) {
 // ============================================================================
 // Property 5 — The same through real matching, protective stops included
 // ============================================================================
+
+/// Fills live orders at random, whole or in part and whatever the price, so that
+/// every order of events within a bar comes up.
+class RandomFillModel : public IFillModel {
+public:
+    RandomFillModel(uint32_t seed, bool partial) : gen_(seed), partial_(partial) {}
+    auto simulate_fill(const Order& order, const BarEvent& bar, double /*slippage_bps*/,
+                       double /*half_spread_bps*/) -> std::optional<Fill> override {
+        std::uniform_int_distribution<int> percent(0, 99);
+        if (order.symbol != bar.symbol || percent(gen_) >= 35) {
+            return std::nullopt;
+        }
+        attempted.insert(order.id.id);
+        double quantity = order.quantity - order.filled_quantity;
+        if (partial_ && percent(gen_) < 50) {
+            quantity *= percent(gen_) / 100.0;
+        }
+        return Fill{.order_id = order.id,
+                    .symbol = order.symbol,
+                    .side = order.side,
+                    .quantity = quantity,
+                    .price = 100.0,
+                    .fill_time = bar.timestamp};
+    }
+    std::set<uint64_t> attempted; // orders that came up for execution
+
+private:
+    std::mt19937 gen_;
+    bool partial_;
+};
 
 /// Random market, limit, stop and stop-limit orders on every bar; checks the book
 /// (unit value 100) against `limits` after every batch.
@@ -790,6 +832,11 @@ public:
     auto name() const -> std::string override { return "RandomMixed"; }
     auto id() const -> std::string override { return "random_mixed"; }
     void on_bar(const BarEvent& bar, StrategyContext& ctx) override {
+        if (std::exchange(breached_, false) && !std::exchange(liquidating_, false)) {
+            ++daily_loss_breaches;
+            check_after_breach(ctx);
+        }
+        liquidating_ = false;
         Exposures exposures;
         for (const auto& [symbol, pos] : ctx.portfolio.positions()) {
             exposures.add(pos.quantity);
@@ -824,16 +871,72 @@ public:
             ctx.submit_order(order);
         }
     }
+    /// Called before the engine acts on the event.
+    void on_risk_action(const RiskActionEvent& event, StrategyContext& ctx) override {
+        if (event.cancel_risk_increasing) {
+            before_breach_ = ctx.get_open_orders();
+            breached_ = true;
+        } else {
+            liquidating_ = true; // cancels everything
+        }
+    }
     std::string breach;
+    int daily_loss_breaches{0};
+    int breach_mismatches{0};
 
 private:
+    /// A daily-loss breach leaves every closing stop, no larger than its position, and
+    /// as much of the other exits as fits into it. Nothing else.
+    void check_after_breach(StrategyContext& ctx) {
+        std::map<std::string, double> exits; // expected, by symbol
+        std::map<uint64_t, double> stops;    // expected, by order
+        auto closable = [&](const Order& order) {
+            const auto pos = ctx.portfolio.position(order.symbol);
+            const double quantity = pos ? pos->quantity : 0.0;
+            return std::max(order.side == OrderSide::Sell ? quantity : -quantity, 0.0);
+        };
+        for (const auto& order : before_breach_) {
+            const double unfilled = order.quantity - order.filled_quantity;
+            const double room = closable(order);
+            if (order.is_risk_liquidation || room == 0.0) {
+                continue;
+            }
+            if (is_stop_type(order.type)) {
+                stops[order.id.id] = order.reduce_only ? unfilled : std::min(unfilled, room);
+            } else {
+                double& total = exits[order.symbol];
+                total = std::min(total + unfilled, room);
+            }
+        }
+        for (const auto& order : ctx.get_open_orders()) {
+            if (order.is_risk_liquidation) {
+                continue;
+            }
+            const double unfilled = order.quantity - order.filled_quantity;
+            double& expected = is_stop_type(order.type) ? stops[order.id.id] : exits[order.symbol];
+            if (is_stop_type(order.type) && !order.reduce_only) {
+                ++breach_mismatches;
+            }
+            expected -= unfilled;
+        }
+        for (const auto& [symbol, left] : exits) {
+            breach_mismatches += std::abs(left) > 1e-9 ? 1 : 0;
+        }
+        for (const auto& [id, left] : stops) {
+            breach_mismatches += std::abs(left) > 1e-9 ? 1 : 0;
+        }
+    }
+
     std::mt19937 gen_;
     PortfolioLimits limits_;
+    std::vector<Order> before_breach_;
+    bool breached_{false};
+    bool liquidating_{false};
 };
 
 TEST(PropertyTest, LimitsHoldThroughMatchingWithStops) {
     constexpr uint32_t kBaseSeed = 0x57095709u;
-    for (int it = 0; it < 400; ++it) {
+    for (int it = 0; it < 900; ++it) {
         const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
         std::mt19937 gen(seed);
         BacktestConfig config;
@@ -855,6 +958,9 @@ TEST(PropertyTest, LimitsHoldThroughMatchingWithStops) {
         }
         BacktestEngine engine(config);
         engine.set_data_feed(std::move(feed));
+        if (it % 3 != 0) {
+            engine.set_fill_model(std::make_unique<RandomFillModel>(seed ^ 0xF111u, it % 3 == 1));
+        }
         auto owned =
             std::make_unique<RandomMixedOrders>(seed ^ 0x9E3779B9u, config.risk.limits.portfolio);
         auto* strategy = owned.get();
@@ -863,6 +969,149 @@ TEST(PropertyTest, LimitsHoldThroughMatchingWithStops) {
         ASSERT_EQ(strategy->breach, "") << "iteration " << it << " (seed=" << seed << ")";
         const auto s0 = engine.get_portfolio().position("S0");
         ASSERT_GE(s0 ? s0->quantity : 0.0, -1e-9) << "shorted a hard-to-borrow symbol, " << seed;
+    }
+}
+
+// What a bar may do to protective stops and to the exits next to them, in any order
+// of execution. The engine is driven directly, without any limits in the way.
+TEST(PropertyTest, StopsAndExitsShareThePosition) {
+    constexpr uint32_t kBaseSeed = 0x5709E817u;
+    constexpr double kEps = 1e-7;
+    int stop_fills = 0;
+    int stops_kept = 0;
+    int stops_ended = 0;
+    int exits_kept = 0;
+    int exits_cut = 0;
+    for (int it = 0; it < 1500; ++it) {
+        const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
+        std::mt19937 gen(seed);
+        auto below = [&](int n) {
+            return std::uniform_int_distribution<int>(0, n - 1)(gen);
+        };
+        BacktestExecutionEngine engine;
+        auto owned = std::make_unique<RandomFillModel>(seed ^ 0xF111u, it % 2 == 1);
+        auto& model = *owned;
+        engine.set_fill_model(std::move(owned));
+        for (int d = 0; d < 40; ++d) {
+            const double start = engine.position("X");
+            for (int n = below(4); n > 0; --n) {
+                auto order = make_market_order(
+                    "X", below(2) == 0 ? OrderSide::Buy : OrderSide::Sell, 1.0 + below(100));
+                if (start != 0.0 && below(3) != 0) { // an exit, half of them exactly fitting
+                    order.side = start > 0.0 ? OrderSide::Sell : OrderSide::Buy;
+                    order.quantity = std::abs(start) * (below(2) == 0 ? 1.0 : (1 + below(6)) / 4.0);
+                }
+                if (const int kind = below(3); kind == 1) {
+                    order.type = OrderType::Limit;
+                    order.limit_price = 100.0;
+                } else if (kind == 2) {
+                    order.type = OrderType::Stop;
+                    order.stop_price = 100.0;
+                }
+                order.tif = below(8) == 0 ? TimeInForce::IOC : TimeInForce::GTC;
+                (void)engine.submit_order(order);
+            }
+            const auto before = engine.get_open_orders();
+            model.attempted.clear();
+            engine.on_bar(BarEvent{.symbol = "X",
+                                   .timestamp = ts_plus_days(base_ts(), d),
+                                   .open = 100,
+                                   .high = 100,
+                                   .low = 100,
+                                   .close = 100});
+            const auto where = [&] {
+                return "seed " + std::to_string(seed) + " bar " + std::to_string(d);
+            };
+
+            // Replay the fills. A stop is protective once it has fitted the position.
+            double position = start;
+            std::map<uint64_t, double> unfilled;
+            std::set<uint64_t> protective;
+            auto closable = [&](OrderSide side) {
+                return std::max(side == OrderSide::Sell ? position : -position, 0.0);
+            };
+            for (const auto& order : before) {
+                unfilled[order.id.id] = order.quantity - order.filled_quantity;
+                if (order.reduce_only) {
+                    protective.insert(order.id.id);
+                }
+            }
+            for (const auto& fill : engine.get_pending_fills()) {
+                if (protective.contains(fill.order_id.id)) {
+                    ++stop_fills;
+                    ASSERT_LE(fill.quantity, closable(fill.side) + kEps) << where();
+                }
+                position += fill.side == OrderSide::Buy ? fill.quantity : -fill.quantity;
+                unfilled[fill.order_id.id] -= fill.quantity;
+                for (const auto& order : before) {
+                    if (is_stop_type(order.type) && closable(order.side) > kEps &&
+                        unfilled[order.id.id] <= closable(order.side)) {
+                        protective.insert(order.id.id);
+                    }
+                }
+            }
+            ASSERT_NEAR(engine.position("X"), position, kEps) << where();
+            position = engine.position("X");
+
+            for (const auto side : {OrderSide::Buy, OrderSide::Sell}) {
+                const double room = closable(side);
+                double opened_before = side == OrderSide::Sell ? -start : start;
+                double opened_after = side == OrderSide::Sell ? -position : position;
+                double claimed = 0.0;
+                for (const auto& old : before) {
+                    if (old.side != side) {
+                        continue;
+                    }
+                    const auto now = *engine.get_order(old.id);
+                    const bool live = now.status == OrderStatus::Working ||
+                                      now.status == OrderStatus::PartialFill;
+                    const double left = unfilled[old.id.id];
+                    if (!old.reduce_only) {
+                        opened_before += old.quantity - old.filled_quantity;
+                    }
+                    if (live && !now.reduce_only) {
+                        opened_after += now.quantity - now.filled_quantity;
+                    }
+                    // Every stop that fits the position is a protective one.
+                    ASSERT_FALSE(live && !now.reduce_only && is_stop_type(now.type) && room > 0.0 &&
+                                 now.quantity - now.filled_quantity <= room)
+                        << where();
+                    if (old.tif != TimeInForce::GTC) {
+                        continue;
+                    }
+                    if (old.reduce_only) {
+                        // Lives exactly as long as the position, at its full size.
+                        if (now.status == OrderStatus::Filled) {
+                            continue;
+                        }
+                        ASSERT_EQ(live, room > 0.0) << where();
+                        ASSERT_DOUBLE_EQ(now.quantity, old.quantity) << where();
+                        ++(live ? stops_kept : stops_ended);
+                    } else if (is_stop_type(old.type)) {
+                        // One too large to be protective never ends up covering less than
+                        // the position, unless its own fills are why.
+                        ASSERT_TRUE(model.attempted.contains(old.id.id) || room == 0.0 ||
+                                    (live && now.quantity - now.filled_quantity >=
+                                                 std::min(left, room) - kEps))
+                            << where();
+                    } else if (left > kEps) {
+                        // An exit that fits next to all older ones is left alone.
+                        claimed += left;
+                        if (!model.attempted.contains(old.id.id) && claimed <= room) {
+                            ASSERT_TRUE(live) << where();
+                            ASSERT_DOUBLE_EQ(now.quantity, old.quantity) << where();
+                            ++exits_kept;
+                        }
+                        exits_cut += now.quantity < old.quantity ? 1 : 0;
+                    }
+                }
+                // The far end of the range never moves out, except up to flat.
+                ASSERT_LE(opened_after, std::max(opened_before, 0.0) + kEps) << where();
+            }
+        }
+    }
+    for (const int count : {stop_fills, stops_kept, stops_ended, exits_kept, exits_cut}) {
+        EXPECT_GT(count, 500); // the cases do come up
     }
 }
 
@@ -985,9 +1234,10 @@ private:
         }
         for (const auto& open : ctx->get_open_orders()) {
             auto& e = symbols[open.symbol];
-            (open.reduce_only              ? e.protective
-             : open.side == OrderSide::Buy ? e.buys
-                                           : e.sells) += open.quantity - open.filled_quantity;
+            if (!open.reduce_only) {
+                (open.side == OrderSide::Buy ? e.buys : e.sells) +=
+                    open.quantity - open.filled_quantity;
+            }
             // Only buy limits are accepted in symbols without a price.
             double& cap = highest_limit[open.symbol];
             cap = std::max(cap, open.limit_price.value_or(0.0));
@@ -1034,6 +1284,7 @@ TEST(PropertyTest, IncrementalBookMatchesARebuildAtEveryOrder) {
     constexpr uint32_t kBaseSeed = 0x57A1Eu;
     int checks = 0;
     int liquidations = 0;
+    int daily_loss_breaches = 0;
     for (int it = 0; it < 150; ++it) {
         const uint32_t seed = kBaseSeed + static_cast<uint32_t>(it);
         std::mt19937 gen(seed);
@@ -1071,12 +1322,17 @@ TEST(PropertyTest, IncrementalBookMatchesARebuildAtEveryOrder) {
         auto owned_risk = std::make_unique<BookAuditor>(config.risk);
         auto* auditor = owned_risk.get();
         engine.set_risk_engine(std::move(owned_risk));
-        engine.add_strategy(std::make_unique<AuditedOrders>(seed ^ 0x9E3779B9u, *auditor));
+        auto owned = std::make_unique<AuditedOrders>(seed ^ 0x9E3779B9u, *auditor);
+        auto* strategy = owned.get();
+        engine.add_strategy(std::move(owned));
         liquidations += engine.run().forced_liquidations;
         ASSERT_EQ(auditor->mismatches, 0) << "iteration " << it << " (seed=" << seed << ")";
+        ASSERT_EQ(strategy->breach_mismatches, 0) << "iteration " << it << " (seed=" << seed << ")";
+        daily_loss_breaches += strategy->daily_loss_breaches;
         checks += auditor->checks;
     }
     EXPECT_GT(checks, 10000);
+    EXPECT_GT(daily_loss_breaches, 50);
     EXPECT_GT(liquidations, 50); // the runs do go through liquidations and delistings
 }
 

@@ -1414,23 +1414,28 @@ TEST(RiskTest, MetricsDrawdownUsesTheReArmedReference) {
 // ============================================================================
 
 TEST(RiskTest, SymbolExposureRange) {
-    auto range = [](double position, double buys, double sells, double protective) {
-        const SymbolExposure e{.position = position,
-                               .buys = buys,
-                               .sells = sells,
-                               .protective = protective,
-                               .price = 1.0,
-                               .currency = Currency::USD};
-        return std::pair{e.lower(), e.upper()};
+    struct Case {
+        double position, buys, sells, lower, upper, net_lower, net_upper;
     };
-    EXPECT_EQ(range(100, 20, 150, 0), (std::pair{-50.0, 120.0}));
-    // Protective stops reach flat and never beyond, whatever else is working.
-    EXPECT_EQ(range(100, 0, 0, 100), (std::pair{0.0, 100.0}));
-    EXPECT_EQ(range(100, 0, 30, 100), (std::pair{0.0, 100.0}));
-    EXPECT_EQ(range(100, 0, 100, 100), (std::pair{0.0, 100.0}));
-    EXPECT_EQ(range(100, 0, 0, 40), (std::pair{60.0, 100.0}));
-    EXPECT_EQ(range(-100, 0, 0, 60), (std::pair{-100.0, -40.0}));
-    EXPECT_EQ(range(-100, 130, 10, 60), (std::pair{-110.0, 30.0}));
+    for (const auto& c : {
+             Case{100, 20, 150, -50, 120, -50, 120},
+             // An end that merely closes the position leaves net at its current size.
+             Case{100, 0, 100, 0, 100, 100, 100},
+             Case{100, 0, 30, 70, 100, 100, 100},
+             Case{-100, 60, 0, -100, -40, -100, -100},
+             Case{-100, 130, 10, -110, 30, -110, 30},
+             Case{0, 50, 40, -40, 50, -40, 50},
+         }) {
+        const SymbolExposure e{.position = c.position,
+                               .buys = c.buys,
+                               .sells = c.sells,
+                               .price = 2.0,
+                               .currency = Currency::USD};
+        EXPECT_EQ((std::pair{e.lower(), e.upper()}), (std::pair{c.lower, c.upper}));
+        const auto totals = BookTotals::of(e);
+        EXPECT_EQ((std::pair{totals.net_lower, totals.net_upper}),
+                  (std::pair{2.0 * c.net_lower, 2.0 * c.net_upper}));
+    }
 }
 
 TEST(RiskTest, IncrementalBookEqualsOneBuiltFromScratch) {
@@ -1452,7 +1457,6 @@ TEST(RiskTest, IncrementalBookEqualsOneBuiltFromScratch) {
             SymbolExposure e{.position = below(2) == 0 ? quantity() : -quantity(),
                              .buys = quantity(),
                              .sells = quantity(),
-                             .protective = quantity(),
                              .price = std::nullopt,
                              .currency = currencies[static_cast<size_t>(below(3))]};
             if (below(200) != 0) {

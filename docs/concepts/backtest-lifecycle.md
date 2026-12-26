@@ -92,8 +92,12 @@ cost of a fill (slippage and spread) is in NAV from the batch it happens in.
 
 **Non-finite data.** A NaN or infinite close marks nothing, and a bar without the
 prices its fill model needs fills nothing; the last finite price stays in force, also
-for borrow fees and delistings. Strategies still receive the bar. An FX rate that is
-not positive and finite is replaced by the last one that was.
+for borrow fees and delistings. Strategies still receive the bar. Nothing else tells
+that a price has gone stale: check `non_finite_closes` in the result, or
+`Position::last_updated` during the run. An FX rate that is not positive and finite is
+replaced by the last valid one the engine asked for, which may be older than the
+provider's own last valid rate; a pair never asked for before its gap has no value, so
+orders that need it are rejected.
 
 ### 3. Completion
 
@@ -106,7 +110,7 @@ Calculate BacktestResult statistics:
     ├── Drawdown (max, avg, duration)
     ├── Trade stats (win rate, profit factor, avg P&L)
     ├── Risk stats (breaches, rejections, liquidations)
-    └── Data stats (bars dropped, delistings, borrow fees)
+    └── Data stats (bars dropped, bars without a finite close, delistings, borrow fees)
 
 Return BacktestResult
 ```
@@ -175,10 +179,26 @@ A resting `Stop` or `StopLimit` order on the opposite side of the open position 
 larger than it is a *protective stop*. It becomes one at submission, or when the entry
 it was submitted with fills. A protective stop can only close:
 
-- It trades at most the position that is open at that moment, and is cancelled once
-  that position is closed or reversed.
-- It shares the position with every other exit. Whatever it closes is taken off the
-  other working orders on its side, oldest first.
+- It trades at most the position that is open at that moment. If there is none, it
+  neither fills nor arms.
+- It shares the position with every other exit. What it closes is taken off the other
+  working orders on its side, but only where they no longer fit into the position. An
+  exit that comes up for execution later on the same bar gives way at once. The rest are
+  settled after the bar: exits claim the remaining position oldest first, and what finds
+  none left is cut. (A stop too large to be protective is cut to the position at most,
+  and then is protective.)
+- It lasts as long as the position. After a bar that leaves no position on its side it
+  is cancelled, without a callback; a position that only touches zero within a bar keeps
+  its stops. **Re-submit the stop when you re-enter on a later bar.** The same goes for
+  the second leg of a breakout straddle, which protects the first once that has filled.
+
+For example, long 100 with a stop for 50 and targets for 50 and 30: after the stop has
+filled, the first target still fits and stays, the second is cancelled.
+
+Positions, and so protective stops, are **per symbol, not per strategy**. If one
+strategy is long and another means to enter a short in the same symbol through a sell
+stop, that stop protects the long instead, and what it closes can be taken off the first
+strategy's exits. Trade a symbol from one strategy only if this matters.
 
 So a stop never stands in the way of an exit, and neither stop plus exit nor stop plus
 take-profit can open the opposite position, even when both are executable on one bar.
@@ -210,13 +230,22 @@ Each symbol counts as a range from `position - sells` to `position + buys`:
 | Measure | Taken at |
 |---------|----------|
 | Gross, leverage, sector, currency | the end with the larger absolute value |
-| Net | all upper ends (for a buy), all lower ends (for a sell) |
+| Net | all upper ends (for a buy), all lower ends (for a sell); an end that merely closes a position counts at its current size |
 | Long / short | upper ends above zero / lower ends below zero |
 
-No combination of fills can then take the book past a limit, with one exception:
-closing orders always pass, and closing one leg of a hedge widens net exposure. Pending
-exits, protective stops included, count towards net for *other* orders: while a hedged
-long has a stop resting, net is judged as if the long could be gone.
+At unchanged prices no combination of fills, in any order, then takes gross, long, short,
+sector or currency exposure past its limit. Protective stops need no room in any of
+them, as they only close.
+
+**Net exposure is different**, because closing orders are never blocked and closing one
+leg of a hedge widens it. The limit holds for every fill that opens or enlarges a
+position. Fills that close one can take net past the limit, by no more than the value
+they close: closing longs towards net short, closing shorts towards net long. Suppose
+the book is long 90,000 and short 90,000 under a net limit of 20,000, and the stop on
+the long leg fills. Net is then -90,000, and up to -110,000 if orders accepted earlier
+fill as well. The engine does not trade to repair this. It rejects orders that would
+push net further out and accepts those that bring it back. To keep a hedge balanced,
+close the other leg in `on_fill()`.
 
 #### Unknown values
 
@@ -229,9 +258,11 @@ rest of the book. Reducing orders still pass.
 ### Loss Limits
 
 **Daily loss** (`max_daily_loss_pct`): NAV after a batch against NAV at the start of
-the UTC day. On a breach the strategy gets an `Alert`, working orders that could still
-open or enlarge a position are cancelled, and only reducing orders are accepted until
-the next day. Exits that fit into the position and protective stops stay.
+the UTC day. On a breach the strategy gets an `Alert`, and only reducing orders are
+accepted until the next day. Working orders are cut down to what can only close the open
+positions: entries are cancelled, exits claim the position oldest first and are cut where
+they exceed it, and a stop larger than the position (say, sized for an add-on that is now
+cancelled) is reduced to it. Protective stops stay as they are.
 
 **Drawdown** (`max_drawdown_pct`): the liquidation sequence.
 
