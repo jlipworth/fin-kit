@@ -74,6 +74,8 @@ In short:
 
 - Core C++ build and tests do **not** require Docker
 - Redis is required for dashboard/streaming workflows
+- Redis and the web server accept connections from this machine only, unless
+  [configured otherwise](docs/SETUP.md#network-access)
 - TimescaleDB is required for data-backed workflows that read/write shared market data
 
 ## Project Structure

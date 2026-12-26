@@ -8,7 +8,9 @@ Usage (from the repository root):
 import contextlib
 import io
 import math
+import socket
 import sys
+import time
 import types
 import unittest
 from unittest import mock
@@ -30,9 +32,11 @@ import ingest
 class FakeRedis:
     """Records xadd calls, raising for the streams in `failing`."""
 
-    def __init__(self, failing=(), reachable=True):
+    def __init__(self, failing=(), reachable=True, error=redis.ConnectionError):
         self.failing = set(failing)
         self.reachable = reachable
+        self.error = error
+        self.attempts = 0
         self.added = {}
 
     def ping(self):
@@ -41,8 +45,9 @@ class FakeRedis:
         return True
 
     def xadd(self, stream, fields, **_):
+        self.attempts += 1
         if stream in self.failing:
-            raise redis.ConnectionError("down")
+            raise self.error("down")
         self.added[stream] = fields
 
 
@@ -92,11 +97,21 @@ class IngestTest(unittest.TestCase):
             r.added, {"market:futures:FV": {"price": "107.5", "timestamp": "5"}}
         )
 
-    def test_redis_error_does_not_abort_remaining_instruments(self):
-        r = FakeRedis(failing={"market:futures:TU"})
+    def test_rejected_command_does_not_abort_remaining_instruments(self):
+        # e.g. WRONGTYPE on one stream
+        r = FakeRedis(failing={"market:futures:TU"}, error=redis.ResponseError)
         df = frame(TU=(103.0, None), FV=(107.5, None))
         self.assertEqual(ingest.publish_snapshot(r, df, 5), 1)
         self.assertIn("market:futures:FV", r.added)
+
+    def test_unreachable_redis_is_tried_once_per_poll(self):
+        # Each attempt may take a full timeout
+        df = frame(TU=(103.0, None), FV=(107.5, None), TY=(110.5, None))
+        for error in (redis.ConnectionError, redis.TimeoutError):
+            r = FakeRedis(failing={"market:futures:TU"}, error=error)
+            self.assertEqual(ingest.publish_snapshot(r, df, 5), 0)
+            self.assertEqual(r.attempts, 1)
+            self.assertIn("Redis unavailable", self.stderr.getvalue())
 
     def test_unusable_responses_publish_nothing(self):
         for df in (None, pd.DataFrame(), pd.DataFrame({"other": [1]})):
@@ -155,6 +170,18 @@ class IngestTest(unittest.TestCase):
         _, kwargs = self.run_main(FakeRedis(), [None])
         self.assertEqual(kwargs["socket_connect_timeout"], 5)
         self.assertEqual(kwargs["socket_timeout"], 5)
+
+    def test_a_stalled_redis_costs_one_timeout_per_poll(self):
+        # A server that accepts connections but never answers
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            with mock.patch.object(ingest, "REDIS_TIMEOUT_S", 0.2):
+                r = ingest.connect_redis(*server.getsockname())
+                start = time.monotonic()
+                published = ingest.publish_snapshot(
+                    r, frame(TU=(103.0, None), FV=(107.5, None)), 5
+                )
+        self.assertEqual(published, 0)
+        self.assertLess(time.monotonic() - start, 1)
 
     def test_interval_must_be_positive(self):
         for bad in ("0", "-1", "nan", "inf", "soon"):

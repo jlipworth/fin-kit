@@ -52,6 +52,8 @@ set, they replace the whole TOML `[database]` section; otherwise they are ignore
 - An empty variable counts as unset, so `TSDB_HOST=""` uses `POSTGRES_HOST`.
 - The port must be a whole number from 1 to 65535. Anything else logs a warning
   and uses 5432.
+- The web server (`web/server`) reads the same variables with the same defaults,
+  except that the user defaults to `postgres`.
 
 ## Data Store
 

@@ -1,34 +1,20 @@
+import { loadConfig } from "./config";
 import { initRedis, startConsumer } from "./redis";
 import { websocketHandler, fanOut, type WsData } from "./ws";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { appRouter } from "./trpc";
 import { initPersistence, persistMessage } from "./persist";
 
-function envInt(value: string | undefined, fallback: number): number {
-  const n = parseInt(value ?? "", 10);
-  return Number.isFinite(n) ? n : fallback;
-}
+const config = loadConfig(process.env);
 
-const WEB_PORT = envInt(process.env.WEB_PORT, 3000);
-const REDIS_HOST = process.env.REDIS_HOST || "localhost";
-const REDIS_PORT = envInt(process.env.REDIS_PORT, 6379);
-const TSDB_HOST = process.env.TSDB_HOST || process.env.POSTGRES_HOST;
-
-initRedis(REDIS_HOST, REDIS_PORT);
-await initPersistence(
-  TSDB_HOST
-    ? {
-        host: TSDB_HOST,
-        port: envInt(process.env.TSDB_PORT || process.env.POSTGRES_PORT, 5432),
-        database: process.env.TSDB_DATABASE || process.env.POSTGRES_DB || "timeseries",
-        username: process.env.TSDB_USER || process.env.POSTGRES_USER || "postgres",
-        password: process.env.TSDB_PASSWORD || process.env.POSTGRES_PASSWORD || "",
-      }
-    : undefined,
-);
+initRedis(config.redis.host, config.redis.port);
+// Not awaited: the live dashboard must start even if the database hangs.
+void initPersistence(config.database);
 
 const server = Bun.serve<WsData>({
-  port: WEB_PORT,
+  ...config.web,
+  // Longer than a history query may take to fail (the default is 10 s)
+  idleTimeout: 60,
 
   fetch(req, server) {
     const url = new URL(req.url);
@@ -64,13 +50,15 @@ const server = Bun.serve<WsData>({
 });
 
 // Start Redis consumer → fan out to WebSocket clients and persist.
-// A message is ACKed once persistence settles; transient failures are retried.
+//
+// Shutdown needs no handling: the process can be killed at any time. Messages
+// not yet saved are still pending in Redis and are saved by the next run.
 startConsumer({ deliver: fanOut, persist: persistMessage }).catch((err) => {
-  // The loop handles its own errors, so this is a bug: exit rather than keep
+  // The loops handle their own errors, so this is a bug: exit rather than keep
   // serving a dashboard that will never update.
   console.error("[server] consumer stopped:", err);
   process.exit(1);
 });
 
-console.log(`[server] listening on http://localhost:${server.port}`);
-console.log(`[server] WebSocket at ws://localhost:${server.port}/ws`);
+console.log(`[server] listening on ${server.url}`);
+console.log(`[server] WebSocket at ws://${server.url.host}/ws`);

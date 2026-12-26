@@ -161,6 +161,28 @@ cmake --build build/build/Release
 ctest --test-dir build/build/Release --output-on-failure
 ```
 
+Tests that need Redis or TimescaleDB are skipped unless you name a server. Use
+throwaway ones: the tests create tables, change Redis settings and consume every
+stream. Do not run the two suites against the same Redis at the same time.
+
+```bash
+docker run -d --name finkit-test-redis -p 127.0.0.1:16379:6379 redis:7-alpine
+docker run -d --name finkit-test-tsdb -p 127.0.0.1:15432:5432 \
+  -e POSTGRES_USER=finkit -e POSTGRES_PASSWORD=finkit timescale/timescaledb:2.32.3-pg17
+
+export FINKIT_TEST_REDIS_URL=redis://127.0.0.1:16379
+
+# C++: DataStoreTest and StreamRedisTest
+TSDB_HOST=127.0.0.1 TSDB_PORT=15432 TSDB_USER=finkit TSDB_PASSWORD=finkit \
+  ctest --test-dir build/build/Release --output-on-failure
+
+# Web server, including Redis → database → history
+cd web/server && bun install
+FINKIT_TEST_TSDB_URL=postgres://finkit:finkit@127.0.0.1:15432/finkit bun test
+
+docker rm -f -v finkit-test-redis finkit-test-tsdb
+```
+
 ## Dependencies
 
 | Dependency | Source | Notes |
@@ -232,6 +254,10 @@ export TSDB_USER=finkit
 export TSDB_PASSWORD=secret
 ```
 
+The database defaults to `finkit`. The web server used to default to
+`timeseries`: if you ran it without `TSDB_DATABASE` or `POSTGRES_DB`, set
+`TSDB_DATABASE=timeseries` to keep using that database.
+
 Alternatively, configure in `~/.config/finkit/config.toml`:
 ```toml
 [database]
@@ -244,3 +270,36 @@ password = "secret"
 
 For Redis, Docker Desktop, and WSL-specific local service setup, see
 [LOCAL_SERVICES.md](LOCAL_SERVICES.md).
+
+### Network access
+
+Neither Redis nor the web server has a login, so by default both accept
+connections from this machine only (`127.0.0.1`). Two variables change that:
+
+| Variable | Used by | Effect |
+|----------|---------|--------|
+| `REDIS_BIND_ADDRESS` | `docker compose` | Address on which Redis is published |
+| `WEB_HOST` | `web/server` | Address on which the dashboard server listens |
+
+Set them to one of this machine's addresses to accept connections on that network
+only, or to `0.0.0.0` for all networks. Anyone who can connect can then read and
+change all data in Redis, or read all data from the web server, so only do this on
+a network you trust. Docker publishes ports past most host firewalls, `ufw`
+included. The dashboard's development server looks for `web/server` on
+`127.0.0.1`, which `0.0.0.0` includes but a single other address does not.
+
+**If the LSEG adapter, or any other publisher, runs on another machine** (for
+example a Windows PC with LSEG Workspace), it can no longer connect until you let
+it in. With this machine at `192.168.1.10`:
+
+```bash
+# On this machine. With 0.0.0.0, local services can still use localhost.
+REDIS_BIND_ADDRESS=0.0.0.0 docker compose up -d
+
+# On the adapter's machine
+uv run ingest.py --redis-host 192.168.1.10
+```
+
+Put `REDIS_BIND_ADDRESS` in `.env` to make it permanent. Safer on an untrusted
+network is to leave the default and use an SSH tunnel from the adapter's machine:
+`ssh -N -L 6379:127.0.0.1:6379 user@192.168.1.10`.

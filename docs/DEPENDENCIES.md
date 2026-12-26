@@ -36,6 +36,8 @@ Renovatebot is configured via `renovate.json` to automatically create PRs when d
 1. **Conan packages** (libpqxx, redis-plus-plus, spdlog, tomlplusplus, eigen)
    - Regex matches `self.requires("name/version")` in `conanfile.py`
    - Checks Conan Center for new versions
+   - Renovate's built-in `conan` manager is disabled, because it finds the same
+     packages again and would open ungrouped, duplicate PRs
 
 2. **QuantLib**
    - Regexes match the version in all four files, so they are updated together

@@ -113,7 +113,8 @@ fin-kit uses [TimescaleDB](https://www.timescale.com/) (PostgreSQL extension) vi
 - **Shared database**: Same instance used by Python repo for data ingestion
 - **Time-series optimized**: Hypertables with automatic partitioning
 - **Standard SQL**: Full PostgreSQL compatibility via libpqxx
-- **Connection pooling**: Efficient connection management for concurrent access
+- **One connection per `DataStore`**: calls from several threads are safe but run
+  one at a time. Create a `DataStore` per thread for concurrent queries
 
 ### Configuration
 
@@ -135,6 +136,45 @@ database = "finkit"
 user = "finkit"
 password = "secret"
 ```
+
+## Live Streaming
+
+Live prices take a separate path through Redis Streams:
+
+```
+adapters/ ──► Redis ──► finkit-stream ──► Redis (calc:*)
+                │
+                └─────► web/server ──┬──► WebSocket clients
+                                     └──► stream_log table ──► history.byStream
+```
+
+The web server delivers and saves messages in two independent loops, so a slow,
+locked or unreachable database never delays the live view.
+
+A message stays pending in the Redis consumer group from when it is read until it
+has been saved. That pending list is the queue between the loops:
+
+| Situation | What happens |
+|-----------|--------------|
+| Database slow or down | Messages wait in Redis. The server holds at most 100 of them in memory and retries every 5 seconds |
+| Queue full | The queue is limited by the trimming of each stream (about 10,000 messages). The oldest unsaved messages are then missing from history; the server logs how many. Live delivery is unaffected |
+| Shutdown or crash | Nothing to wait for: the next run saves what is still pending. It also sends those messages to live clients again, since it cannot know whether they were delivered |
+| Persistence not configured (no `TSDB_HOST`) | Messages are delivered live and discarded. Configuring it later does not recover them |
+| Data rejected by the database | The message is logged and discarded, because retrying cannot help |
+
+Writes are idempotent, so a message is saved once even if it is retried. Each
+write gives up after 5 seconds on the server and 12 seconds overall, and history
+queries, which have their own connections, after 10 and 17. The limits are set
+with the `statement_timeout` and `lock_timeout` connection parameters. PgBouncer
+rejects these unless they are listed in its `ignore_startup_parameters`, and then
+only the overall limits apply.
+
+The server creates and upgrades `stream_log` itself, including when it has been
+converted to a compressed hypertable. `entry_id`, the message's Redis id, is
+`NULL` in rows older than that column. Older TimescaleDB versions (2.17, for
+example) do not allow a unique index on a compressed hypertable. Duplicates are
+still skipped there, except when two servers write the same message at the same
+moment.
 
 ## Module Interaction Pattern
 

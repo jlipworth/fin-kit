@@ -11,6 +11,8 @@ const TREASURY_INSTRUMENTS = [
   { code: "US", label: "30Y T-Bond (US)" },
 ];
 
+const HISTORY_RETRY_MS = 30_000;
+
 const PATTERNS = ["market:futures:*", "heartbeat:*", "calc:*"];
 
 interface InstrumentPanelProps {
@@ -26,7 +28,16 @@ function InstrumentPanel({ code, label, latest, connected }: InstrumentPanelProp
   // when TimescaleDB is not configured, in which case the chart is live-only.
   const historyQuery = trpc.history.byStream.useQuery(
     { stream, limit: 500 },
-    { retry: false, refetchOnWindowFocus: false, staleTime: Infinity },
+    {
+      retry: false,
+      refetchOnWindowFocus: false,
+      staleTime: Infinity,
+      // Pick up history once an outage ends, but do not ask again if it is disabled.
+      refetchInterval: ({ state }) =>
+        state.status === "error" && state.error?.data?.code !== "PRECONDITION_FAILED"
+          ? HISTORY_RETRY_MS
+          : false,
+    },
   );
 
   const history = useMemo<HistoryPoint[] | undefined>(
@@ -42,7 +53,6 @@ function InstrumentPanel({ code, label, latest, connected }: InstrumentPanelProp
       label={label}
       latest={latest}
       history={history}
-      historySettled={!historyQuery.isPending}
       dimmed={!connected}
     />
   );

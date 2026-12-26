@@ -2,7 +2,9 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      # Redis has no password, so only this machine can connect by default. To
+      # let in an adapter on another machine, see "Network access" in docs/SETUP.md
+      - "${REDIS_BIND_ADDRESS:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
     command: redis-server --appendonly yes
     volumes:
       - redis_data:/data
